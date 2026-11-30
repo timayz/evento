@@ -1,7 +1,7 @@
 //! A journal that models what a crash does to unflushed writes, and storage
 //! that fails.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -91,6 +91,9 @@ impl Durable {
 pub struct FaultJournal {
     durable: Durable,
     pending: Mutex<Vec<Staged>>,
+    /// How many times this journal [crashed](Self::crash): a flush caught in
+    /// its fsync by one lands nothing.
+    crashes: AtomicU64,
     flush_lock: tokio::sync::Mutex<()>,
     /// How long a flush's fsync takes, in virtual time.
     fsync_delay: Mutex<Duration>,
@@ -152,6 +155,7 @@ impl FaultJournal {
         Self {
             durable: Durable::Memory(InMemoryJournal::new()),
             pending: Mutex::new(Vec::new()),
+            crashes: AtomicU64::new(0),
             flush_lock: tokio::sync::Mutex::new(()),
             fsync_delay: Mutex::new(Duration::ZERO),
             faults: Mutex::new(None),
@@ -211,8 +215,11 @@ impl FaultJournal {
         *self.faults.lock().unwrap() = None;
     }
 
-    /// A crash: whatever was staged and not flushed is gone.
+    /// A crash: whatever was staged and not flushed is gone, the batch of a
+    /// flush still in its fsync included — whichever task runs that flush,
+    /// stopped by now or not.
     pub fn crash(&self) {
+        self.crashes.fetch_add(1, Ordering::SeqCst);
         self.pending.lock().unwrap().clear();
     }
 
@@ -303,9 +310,19 @@ impl Journal for FaultJournal {
         let batch = std::mem::take(&mut *self.pending.lock().unwrap());
         let delay = *self.fsync_delay.lock().unwrap();
         if !delay.is_zero() {
-            // A crash meanwhile (the node's tasks aborted) drops this future,
-            // and the batch with it: it never became durable.
+            // A crash meanwhile takes the batch with it: it never became
+            // durable. Its flusher need not be stopped yet — a node's lazy
+            // flusher is aborted only once its inbox task is dropped, and
+            // one whose fsync just ended runs first. Landing its batch then
+            // would write under the node reopened since, which read the
+            // journal without it: a vote fence below the one that node
+            // restarted at and reported, for one — a journal found rolled
+            // back that never was (#621).
+            let crashes = self.crashes.load(Ordering::SeqCst);
             tokio::time::sleep(delay).await;
+            if self.crashes.load(Ordering::SeqCst) != crashes {
+                anyhow::bail!("crashed during the fsync");
+            }
         }
         for staged in batch {
             self.persist(staged).await?;
