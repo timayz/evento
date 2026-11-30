@@ -508,3 +508,34 @@ async fn a_write_dropped_while_its_id_waits_for_the_clock_bound_is_let_go() {
         mark - cluster.nodes[0].stable_micros()
     );
 }
+
+/// A crash takes the batch of a flush caught in its fsync, whether the task
+/// flushing was stopped or not (#621): a node's lazy flusher outlives the
+/// abort of its inbox task by a turn, and the simulator reopens the journal
+/// in that turn. Landed afterwards, the batch would lower what the reopened
+/// node read and reported — the swarm found a node "rolled back" over the
+/// journal it was left with.
+#[tokio::test(start_paused = true)]
+async fn a_crash_takes_the_batch_of_a_flush_in_its_fsync() {
+    let journal = Arc::new(FaultJournal::new());
+    journal.set_fsync_delay(Duration::from_millis(3));
+    journal.save_vote_fence(above_now(0)).await.unwrap();
+    let flusher = {
+        let journal = Arc::clone(&journal);
+        tokio::spawn(async move { journal.flush().await })
+    };
+    // The flusher takes the batch and waits for its fsync.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    journal.crash();
+
+    assert!(
+        flusher.await.unwrap().is_err(),
+        "a flush the crash caught reported its batch durable"
+    );
+    assert!(
+        journal.load_vote_fence().await.unwrap().is_none(),
+        "a batch landed after the crash that caught it in its fsync"
+    );
+    assert!(journal.durable_is_pristine().await);
+}
