@@ -6,7 +6,7 @@
   :jvm-opts ["-Djava.awt.headless=true"]
   :dependencies [[org.clojure/clojure "1.12.7"]
                  ;; Jepsen bundles Elle (the strict-serializability checker).
-                 [jepsen "0.3.15"]
+                 [jepsen "0.3.16"]
                  [clj-http "3.13.1"]
                  [cheshire "6.2.1"]]
   :repl-options {:init-ns evento-cluster.core})
