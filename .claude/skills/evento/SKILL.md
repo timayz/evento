@@ -509,6 +509,11 @@ sub.shutdown().await?;
   `StoppedByHandler`, `LostOwnership` (another worker claimed the key), `Failed(err)`
   (retries exhausted, no `.continue_on_error()`), or `Panicked`. Await it to notice a
   dead subscription instead of discovering a stale read model later.
+- A worker reads on from the cursor it acknowledged, not from the store's: one replaced by
+  another (a rolling deploy) may handle up to `ack_every` more events before its fenced
+  acknowledge is refused, and at rest it stops within one `poll_interval`. Handlers are
+  idempotent anyway (at-least-once); `.reread_cursor()` reads the cursor before every chunk
+  instead, one more store round trip each, for handlers costly to run twice.
 - `.supervised()` replaces a hand-written supervisor: after a pass that failed past `.retry(n)`
   (or a handler panic) the worker does not stop with `Failed`; it waits (1 s doubling to 5 min,
   `.restart_backoff(min, max)`) and goes on from its cursor at the failing event. `sub.state()` →

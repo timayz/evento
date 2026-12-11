@@ -480,6 +480,14 @@ pub struct SubscriptionBuilder<E: Executor> {
     ack_every: Option<u16>,
     /// Where this subscription's cursor lives — see [`CursorStore`].
     cursor_store: CursorStore,
+    /// The cursor of a persisted subscription as this worker knows it under
+    /// its fence: what it last read from the store or had acknowledged
+    /// there. `None` when it has to be read: before the first pass of a
+    /// claim, and after a pass that did not end well.
+    held_cursor: Mutex<Option<Option<Value>>>,
+    /// Whether every chunk reads the cursor from the store (see
+    /// [`reread_cursor`](Self::reread_cursor)).
+    reread_cursor: bool,
     /// When set and this subscription has no cursor yet, the cursor is seeded
     /// at the stream's head before the first read, so history is never
     /// delivered.
@@ -511,6 +519,29 @@ enum CursorStore {
 impl CursorStore {
     fn is_ephemeral(&self) -> bool {
         matches!(self, Self::Local(_))
+    }
+}
+
+/// Forgets the cursor a worker holds when dropped, unless told to
+/// [`keep`](Self::keep) it: a pass that returns an error, panics or is
+/// dropped before its end leaves none behind.
+struct HeldCursor<'a> {
+    cell: &'a Mutex<Option<Option<Value>>>,
+    keep: bool,
+}
+
+impl HeldCursor<'_> {
+    fn keep(mut self, keep: bool) {
+        self.keep = keep;
+    }
+}
+
+impl Drop for HeldCursor<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            // Not `expect`: this runs while a handler's panic unwinds.
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -808,6 +839,8 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
             shutdown_rx: None,
             ack_every: None,
             cursor_store: CursorStore::Persisted,
+            held_cursor: Mutex::new(None),
+            reread_cursor: false,
             start_from_latest: false,
             stop_flag: AtomicBool::new(false),
             latest_ts_cache: Mutex::new(None),
@@ -1069,12 +1102,49 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// The cursor is flushed to the store every `v` events and at the end of
     /// every chunk, instead of once per event. Delivery stays at-least-once
     /// (handlers must already be idempotent); the trade-off is the fencing
-    /// bound — a worker that has lost ownership stops within `v` events plus
-    /// the per-pass ownership check, and after a crash up to `v` events are
-    /// redelivered. Defaults to the chunk size. Values below 1 are clamped
-    /// to 1 (ack per event, the pre-batching behavior).
+    /// bound — a worker that has lost ownership stops within `v` events,
+    /// at the acknowledge that is refused (see
+    /// [`reread_cursor`](Self::reread_cursor)), and after a crash up to `v`
+    /// events are redelivered. Defaults to the chunk size. Values below 1
+    /// are clamped to 1 (ack per event, the pre-batching behavior).
     pub fn ack_every(mut self, v: u16) -> Self {
         self.ack_every = Some(v.max(1));
+
+        self
+    }
+
+    /// Makes the worker read its cursor from the store before every chunk,
+    /// and learn there whether it still owns the subscription.
+    ///
+    /// Left alone, a worker keeps the cursor it acknowledged and reads on
+    /// from it: the acknowledge is fenced, so it is what refuses a worker
+    /// another one replaced, and the read before each chunk was one more
+    /// round trip to the store for what the worker knew already (issue
+    /// #629). It reads the cursor from the store only where it cannot know
+    /// it, or has to ask who owns the subscription:
+    ///
+    /// - on its first pass, and on the first after a pass that failed;
+    /// - on a pass the [`poll_interval`](Self::poll_interval) started, so a
+    ///   replaced worker with nothing to handle still stops within one
+    ///   interval.
+    ///
+    /// The price is paid at a takeover. A replaced worker woken by a write
+    /// handles the events it reads, up to [`ack_every`](Self::ack_every) of
+    /// them, before its acknowledge is refused and it stops: the new worker
+    /// handles them too. With the read, it stops before it handles any —
+    /// unless the takeover lands while it is at a chunk, which no read
+    /// rules out. Delivery is at-least-once either way; this is for the
+    /// subscription whose handlers are costly to run twice, when its
+    /// workers are replaced while events come in.
+    ///
+    /// A cursor moved in the store under a running worker — by hand, not
+    /// through a claim — is likewise read at the next of the passes above
+    /// only, and overwritten by an acknowledge before that.
+    ///
+    /// An [`ephemeral`](Self::ephemeral) subscription reads no cursor from
+    /// the store either way.
+    pub fn reread_cursor(mut self) -> Self {
+        self.reread_cursor = true;
 
         self
     }
@@ -1273,7 +1343,8 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// nothing a wake-up did not bring, and each one is a read of the store
     /// — with dozens of subscriptions at rest, most of what an idle process
     /// does (issue #610). A worker that lost its subscription to another
-    /// notices at its next pass, so within this interval at the latest.
+    /// notices at its next acknowledge or at the next pass this interval
+    /// starts, so within it at the latest.
     pub fn poll_interval(mut self, v: Duration) -> Self {
         self.poll_interval = Some(v);
 
@@ -1283,7 +1354,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// Makes the worker wait `v` after a pass before it starts the next one,
     /// so the writes of a burst are handled by one pass instead of one each.
     ///
-    /// A pass costs a cursor read and an event read whatever it finds, and
+    /// A pass costs a read of the store whatever it finds, and
     /// under a steady stream of writes a subscription runs one per write.
     /// With a window of 20 to 50 ms it runs at most one per window, each
     /// handling everything written meanwhile. The price is latency: an event
@@ -1551,6 +1622,8 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// the filters its passes read with. It can be done again after a
     /// failure part of the way.
     async fn claim(&mut self, executor: &E, id: &Ulid) -> anyhow::Result<Arc<[EventFilter]>> {
+        // A cursor held from an earlier claim was held under its fence.
+        *self.held_cursor.lock().expect("held cursor poisoned") = None;
         self.settle_routing_key(executor).await?;
         self.check_dead_letters(executor).await?;
 
@@ -1575,12 +1648,36 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         self.routing_key.clone().unwrap_or(RoutingKey::Value(None))
     }
 
+    /// One pass. `polled` says the poll interval started it, and not a
+    /// write or a wait of the worker's own: such a pass reads the cursor
+    /// from the store, and learns there whether the worker still owns the
+    /// subscription, where the others go on from the cursor held in memory.
     #[tracing::instrument(skip_all, fields(subscription = Empty))]
     async fn process(
         &self,
         executor: &E,
         id: &Ulid,
         aggregators: &Arc<[EventFilter]>,
+        polled: bool,
+    ) -> anyhow::Result<ProcessOutcome> {
+        // A pass that fails, panics or is abandoned leaves the held cursor
+        // forgotten, and the next one reads it from the store: an
+        // acknowledge that failed may have been applied all the same.
+        let held = HeldCursor {
+            cell: &self.held_cursor,
+            keep: false,
+        };
+        let outcome = self.pass(executor, id, aggregators, polled).await;
+        held.keep(outcome.is_ok());
+        outcome
+    }
+
+    async fn pass(
+        &self,
+        executor: &E,
+        id: &Ulid,
+        aggregators: &Arc<[EventFilter]>,
+        polled: bool,
     ) -> anyhow::Result<ProcessOutcome> {
         // Drains all currently-available events back-to-back and returns as soon
         // as it catches up. The caller (`start`'s loop) owns all waiting — poll
@@ -1589,6 +1686,9 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         tracing::Span::current().record("subscription", self.resolved_key());
 
         let ack_every = usize::from(self.ack_every.unwrap_or(self.chunk_size).max(1));
+        // Only the first chunk of a polled pass asks the store: the ones
+        // after it each follow an acknowledge the store accepted.
+        let mut reread = polled;
 
         loop {
             // Checked here as well as after each handler: a handler that calls
@@ -1599,7 +1699,10 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                 return Ok(ProcessOutcome::StoppedByHandler);
             }
 
-            let cursor = match self.current_cursor(executor, id).await? {
+            let cursor = match self
+                .next_cursor(executor, id, std::mem::take(&mut reread))
+                .await?
+            {
                 CursorRead::At(cursor) => cursor,
                 CursorRead::LostOwnership => return Ok(ProcessOutcome::LostOwnership),
             };
@@ -2110,11 +2213,38 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         Ok(())
     }
 
-    /// Where the next read starts, and whether this worker still owns the
+    /// Where the next chunk starts: the cursor this worker holds, or the
+    /// store's when it holds none, when `reread` asks or when every chunk
+    /// is to ask ([`reread_cursor`](Self::reread_cursor)) — and with the
+    /// store's, whether this worker still owns the subscription.
+    async fn next_cursor(
+        &self,
+        executor: &E,
+        id: &Ulid,
+        reread: bool,
+    ) -> anyhow::Result<CursorRead> {
+        if !reread && !self.reread_cursor {
+            let held = self.held_cursor.lock().expect("held cursor poisoned");
+            if let Some(cursor) = held.clone() {
+                return Ok(CursorRead::At(cursor));
+            }
+        }
+        let read = self.current_cursor(executor, id).await?;
+        // An ephemeral subscription's cursor is in its cell already.
+        if !self.cursor_store.is_ephemeral() {
+            *self.held_cursor.lock().expect("held cursor poisoned") = match &read {
+                CursorRead::At(cursor) => Some(cursor.clone()),
+                CursorRead::LostOwnership => None,
+            };
+        }
+        Ok(read)
+    }
+
+    /// The cursor in the store, and whether this worker still owns the
     /// subscription.
     ///
     /// The one place the two cursor stores are told apart on the read side;
-    /// `process` and `seed_latest_cursor` both go through it.
+    /// `next_cursor` and `seed_latest_cursor` both go through it.
     async fn current_cursor(&self, executor: &E, id: &Ulid) -> anyhow::Result<CursorRead> {
         match &self.cursor_store {
             // Bound out of the guard in one statement: holding it across the
@@ -2173,10 +2303,14 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
             .acknowledge(
                 self.resolved_key().to_owned(),
                 *id,
-                cursor,
+                cursor.clone(),
                 latest.saturating_sub(event_ts),
             )
             .await?;
+        // The store took it under this worker's fence: the next chunk reads
+        // on from it without asking.
+        *self.held_cursor.lock().expect("held cursor poisoned") =
+            acknowledged.then_some(Some(cursor));
         if acknowledged {
             self.advance(at, at.unwrap_or(0));
         }
@@ -2644,6 +2778,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                 //
                 // Neither does a worker whose claim failed in `start`: that
                 // failure is counted first.
+                let mut polled = false;
                 if std::mem::take(&mut trouble.resuming) || unclaimed.is_some() {
                 } else if let Some(wait) = gated {
                     tokio::select! {
@@ -2653,7 +2788,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                 } else {
                     match write_watch.as_mut() {
                         Some(rx) => tokio::select! {
-                            _ = interval.tick() => {}
+                            _ = interval.tick() => polled = true,
                             res = rx.changed() => {
                                 if res.is_ok() {
                                     rx.borrow_and_update();
@@ -2662,7 +2797,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                             _ = shutdown_rx.changed() => break StopReason::Shutdown,
                         },
                         None => tokio::select! {
-                            _ = interval.tick() => {}
+                            _ = interval.tick() => polled = true,
                             _ = shutdown_rx.changed() => break StopReason::Shutdown,
                         },
                     }
@@ -2730,32 +2865,38 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                     }
                     match self.retry {
                         Some(retry) => {
-                            (|| async { self.process(&executor, &id, &read_aggregators).await })
-                                .retry(
-                                    ExponentialBuilder::default()
-                                        .with_jitter()
-                                        .with_max_times(retry.into()),
-                                )
-                                .sleep(move |dur| {
-                                    let mut rx = sleep_rx.clone();
-                                    async move {
-                                        tokio::select! {
-                                            _ = tokio::time::sleep(dur) => {}
-                                            _ = rx.wait_for(|stop| *stop) => {}
-                                        }
+                            (|| async {
+                                self.process(&executor, &id, &read_aggregators, polled)
+                                    .await
+                            })
+                            .retry(
+                                ExponentialBuilder::default()
+                                    .with_jitter()
+                                    .with_max_times(retry.into()),
+                            )
+                            .sleep(move |dur| {
+                                let mut rx = sleep_rx.clone();
+                                async move {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(dur) => {}
+                                        _ = rx.wait_for(|stop| *stop) => {}
                                     }
-                                })
-                                .when(move |_| !shutdown_requested(&when_rx))
-                                .notify(|err, dur| {
-                                    tracing::error!(
-                                        error = %err,
-                                        duration = ?dur,
-                                        "Failed to process event"
-                                    );
-                                })
+                                }
+                            })
+                            .when(move |_| !shutdown_requested(&when_rx))
+                            .notify(|err, dur| {
+                                tracing::error!(
+                                    error = %err,
+                                    duration = ?dur,
+                                    "Failed to process event"
+                                );
+                            })
+                            .await
+                        }
+                        _ => {
+                            self.process(&executor, &id, &read_aggregators, polled)
                                 .await
                         }
-                        _ => self.process(&executor, &id, &read_aggregators).await,
                     }
                 };
                 tokio::pin!(process_fut);
@@ -2999,7 +3140,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         loop {
             let outcome = match self.retry {
                 Some(retry) => {
-                    (|| async { self.process(executor, &id, &read_aggregators).await })
+                    (|| async { self.process(executor, &id, &read_aggregators, false).await })
                         .retry(
                             ExponentialBuilder::default()
                                 .with_jitter()
@@ -3015,7 +3156,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                         })
                         .await
                 }
-                _ => self.process(executor, &id, &read_aggregators).await,
+                _ => self.process(executor, &id, &read_aggregators, false).await,
             }?;
 
             match outcome {
@@ -4382,6 +4523,11 @@ mod tests {
     struct LedgerInner {
         events: Vec<Event>,
         cursor: Mutex<Option<Value>>,
+        /// The worker that claimed last: the fence of the acknowledges.
+        owner: Mutex<Option<Ulid>>,
+        /// How many times a worker asked whether it owns the subscription,
+        /// which is once per read of its cursor.
+        asked: AtomicUsize,
         dead_letters: Mutex<Vec<DeadLetter>>,
         /// Fired by a test in place of a write (see [`Ledger::wrote`]).
         signal: crate::WriteSignal,
@@ -4418,6 +4564,8 @@ mod tests {
                     })
                     .collect(),
                 cursor: Mutex::new(None),
+                owner: Mutex::new(None),
+                asked: AtomicUsize::new(0),
                 dead_letters: Mutex::new(Vec::new()),
                 signal: crate::WriteSignal::new(),
                 heard: AtomicBool::new(false),
@@ -4442,6 +4590,16 @@ mod tests {
 
         fn reads(&self) -> usize {
             self.0.reads.load(Ordering::SeqCst)
+        }
+
+        /// How many times a worker read its cursor from the store.
+        fn asked(&self) -> usize {
+            self.0.asked.load(Ordering::SeqCst)
+        }
+
+        /// Another worker claims the subscription.
+        fn taken_over(&self) {
+            *self.0.owner.lock().unwrap() = Some(Ulid::generate());
         }
 
         /// Takes the store away, or brings it back: away, its reads fail.
@@ -4546,20 +4704,25 @@ mod tests {
         async fn is_subscriber_running(
             &self,
             _key: String,
-            _worker_id: Ulid,
+            worker_id: Ulid,
         ) -> anyhow::Result<bool> {
-            Ok(true)
+            self.0.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(*self.0.owner.lock().unwrap() == Some(worker_id))
         }
-        async fn upsert_subscriber(&self, _key: String, _worker_id: Ulid) -> anyhow::Result<()> {
+        async fn upsert_subscriber(&self, _key: String, worker_id: Ulid) -> anyhow::Result<()> {
+            *self.0.owner.lock().unwrap() = Some(worker_id);
             Ok(())
         }
         async fn acknowledge(
             &self,
             _key: String,
-            _worker_id: Ulid,
+            worker_id: Ulid,
             cursor: Value,
             _lag: u64,
         ) -> anyhow::Result<bool> {
+            if *self.0.owner.lock().unwrap() != Some(worker_id) {
+                return Ok(false);
+            }
             *self.0.cursor.lock().unwrap() = Some(cursor);
             Ok(true)
         }
@@ -5027,6 +5190,139 @@ mod tests {
         }
     }
 
+    /// Issue #629: a pass reads its cursor from the store once and goes on
+    /// from the one it acknowledged, chunk after chunk; told to, it reads
+    /// it before every chunk as it did.
+    #[tokio::test]
+    async fn a_backlog_is_drained_at_one_read_of_the_cursor() {
+        let _unlogged = unlogged().await;
+        // Five chunks of two, and the read that finds nothing left.
+        for (reread, asked) in [(false, 1), (true, 6)] {
+            let store = Ledger::of(10);
+            let handler = Flaky::default();
+            let mut builder = handler.builder("sagas").chunk_size(2);
+            if reread {
+                builder = builder.reread_cursor();
+            }
+            builder.run_once(&store).await.unwrap();
+
+            assert_eq!(handler.runs.lock().unwrap().len(), 10);
+            assert!(store.drained().await);
+            assert_eq!(store.asked(), asked, "reread {reread}");
+        }
+    }
+
+    /// Issue #629: a pass a write started reads no cursor from the store,
+    /// one the poll interval started does.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_polled_pass_reads_the_cursor_from_the_store() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(3).heard();
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .poll_interval(Duration::from_secs(60))
+            .start(&store)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!((store.asked(), store.reads()), (1, 1), "the first pass");
+
+        store.wrote("test/Thing", "Happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!((store.asked(), store.reads()), (1, 2), "a write's pass");
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((store.asked(), store.reads()), (2, 3), "a polled pass");
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #629: the pass after a failed one reads the cursor from the
+    /// store again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pass_forgets_the_cursor_it_held() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(3);
+        let handler = Flaky::default().failing("thing-1", 1);
+        handler
+            .builder("sagas")
+            .ack_every(1)
+            .run_once(&store)
+            .await
+            .unwrap();
+
+        assert_eq!(handler.runs_of("thing-0"), 1, "acknowledged before");
+        assert_eq!(handler.runs_of("thing-1"), 2);
+        assert_eq!(store.asked(), 2, "the pass and its retry");
+    }
+
+    /// Issue #629: a replaced worker that goes on from the cursor it holds
+    /// handles what it reads until its acknowledge is refused; one that
+    /// reads its cursor before every chunk handles nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_worker_stops_at_the_acknowledge_that_is_refused() {
+        let _unlogged = unlogged().await;
+        for (reread, handled) in [(false, 2), (true, 0)] {
+            // Nothing is stable yet: the worker claims, reads nothing and
+            // looks again by itself.
+            let store = Ledger::of(5).heard();
+            store.stable(1);
+            let handler = Flaky::default();
+            let mut builder = handler
+                .builder("sagas")
+                .ack_every(2)
+                .poll_interval(Duration::from_secs(3600));
+            if reread {
+                builder = builder.reread_cursor();
+            }
+            let subscription = builder.start(&store).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            store.taken_over();
+            store.stable(60_000);
+
+            assert!(matches!(
+                subscription.stopped().await,
+                StopReason::LostOwnership
+            ));
+            assert_eq!(
+                handler.runs.lock().unwrap().len(),
+                handled,
+                "reread {reread}"
+            );
+            assert!(
+                store.0.cursor.lock().unwrap().is_none(),
+                "nothing is acknowledged over the new worker"
+            );
+        }
+    }
+
+    /// Issue #629: a replaced worker with nothing to handle learns it at
+    /// the next pass its poll interval starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_worker_at_rest_stops_within_a_poll_interval() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(0).heard();
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .start(&store)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        store.taken_over();
+        // A wake that brings nothing asks nothing.
+        store.wrote("test/Thing", "Happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(subscription.stop_reason().is_none());
+
+        tokio::time::sleep(super::HEARD_POLL_INTERVAL).await;
+        assert!(matches!(
+            subscription.stop_reason(),
+            Some(StopReason::LostOwnership)
+        ));
+    }
+
     /// Issue #531: with a `coalesce` window the writes of a burst are
     /// handled by one pass, and a write after a quiet time by one at once.
     #[tokio::test(start_paused = true)]
@@ -5112,6 +5408,8 @@ mod tests {
         let store = Ledger(Arc::new(LedgerInner {
             events,
             cursor: Mutex::new(None),
+            owner: Mutex::new(None),
+            asked: AtomicUsize::new(0),
             dead_letters: Mutex::new(Vec::new()),
             signal: crate::WriteSignal::new(),
             heard: AtomicBool::new(false),

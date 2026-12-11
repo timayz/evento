@@ -501,3 +501,12 @@ async fn evento_turso_tenant_streams_are_isolated() -> anyhow::Result<()> {
 async fn sizing_idle_subscriptions() -> anyhow::Result<()> {
     evento_test::sizing_idle_subscriptions(&Turso::in_memory().await?).await
 }
+
+/// Not a test: what draining a backlog costs a Turso store, with the cursor
+/// held and read before every chunk (#629).
+/// `cargo test -p evento-turso --test turso sizing_drain -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, not a test"]
+async fn sizing_drain() -> anyhow::Result<()> {
+    evento_test::sizing_drain(&Turso::in_memory().await?, || async { Ok(0) }).await
+}
