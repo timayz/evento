@@ -492,6 +492,8 @@ pub struct SubscriptionBuilder<E: Executor> {
     /// Cached `(sampled at, latest event timestamp in seconds)` feeding the
     /// lag metric, so acknowledges don't pay a MAX() scan each.
     latest_ts_cache: Mutex<Option<(Instant, u64)>>,
+    /// How far the worker got, told as it acknowledges (see [`Progress`]).
+    progress: tokio::sync::watch::Sender<Progress>,
 }
 
 /// Where a subscription's cursor lives.
@@ -682,6 +684,82 @@ impl std::fmt::Debug for LagProbe {
     }
 }
 
+/// How far a running subscription got, as its worker knows it
+/// ([`Subscription::progress`]): told by the worker as it acknowledges, so
+/// reading it costs no read of the store.
+///
+/// Stamps are [`Event::timestamp_micros`](crate::Event::timestamp_micros).
+/// The default is a worker that said nothing yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The stamp of the event the cursor is at; `None` while the worker has
+    /// not told of one. Other events of that stamp may be left to handle.
+    pub acknowledged: Option<u64>,
+    /// Every event the subscription follows that is stamped **before** this
+    /// was handled and acknowledged, and no other such event will come.
+    ///
+    /// Each acknowledgement brings it to the stamp of its event. The end of
+    /// a pass that left nothing readable brings it further: to the
+    /// stability watermark the pass read under
+    /// ([`Executor::stable_timestamp`](crate::Executor::stable_timestamp)),
+    /// whether or not an event was there to handle, and on a store without
+    /// one, where each write has a stamp of its own, past the cursor's
+    /// event.
+    pub handled_before: u64,
+}
+
+impl Progress {
+    /// Whether every event followed and stamped at `micros` or before was
+    /// handled: the event stamped `micros` itself, when the subscription
+    /// follows it.
+    pub fn is_past(&self, micros: u64) -> bool {
+        self.handled_before > micros
+    }
+}
+
+/// The stamp of the event `cursor` names, in microseconds; `None` for a
+/// value that is no event's cursor.
+fn cursor_micros(cursor: &Value) -> Option<u64> {
+    let cursor = crate::Event::deserialize_cursor(cursor).ok()?;
+    Some(
+        cursor
+            .t
+            .saturating_mul(1_000_000)
+            .saturating_add(u64::from(cursor.s) * 1_000),
+    )
+}
+
+/// What tells, at no read, that a worker at rest has nothing left to handle
+/// (see [`Subscription::handled_through`]). Only over a store whose signal
+/// tells of every write
+/// ([`Executor::hears_every_write`](crate::Executor::hears_every_write)).
+struct AtRest {
+    /// The signal the worker wakes on.
+    writes: tokio::sync::watch::Receiver<u64>,
+    /// Asks the executor for its stability watermark: the handle is not
+    /// generic over it.
+    stable: Box<dyn Fn() -> StableFuture + Send + Sync>,
+}
+
+type StableFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send>>;
+
+impl std::fmt::Debug for AtRest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AtRest")
+    }
+}
+
+/// What a worker at rest says of a stamp (see [`Subscription::rest`]).
+enum Rest {
+    /// Nothing stamped there or before is left to handle.
+    Past,
+    /// Nothing is left below the watermark, which passes the stamp in about
+    /// this long.
+    Until(Duration),
+    /// The worker is not at rest, or cannot be told to be.
+    Busy,
+}
+
 /// What a single `process` pass concluded, beyond a hard error.
 enum ProcessOutcome {
     /// Everything currently available was processed (or nothing was pending).
@@ -732,6 +810,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
             start_from_latest: false,
             stop_flag: AtomicBool::new(false),
             latest_ts_cache: Mutex::new(None),
+            progress: tokio::sync::watch::Sender::new(Progress::default()),
         }
     }
 
@@ -2079,20 +2158,39 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         // propagating a handler error, and that is what makes a retry resume at
         // the failing event instead of replaying the chunk. An in-memory cursor
         // that skipped this would silently reintroduce replay-on-retry.
+        let at = cursor_micros(&cursor);
         if let CursorStore::Local(cell) = &self.cursor_store {
             *cell.lock().expect("local cursor poisoned") = Some(cursor);
+            self.advance(at, at.unwrap_or(0));
             return Ok(true);
         }
 
         let latest = self.cached_latest_timestamp(executor, aggregators).await?;
-        executor
+        let acknowledged = executor
             .acknowledge(
                 self.resolved_key().to_owned(),
                 *id,
                 cursor,
                 latest.saturating_sub(event_ts),
             )
-            .await
+            .await?;
+        if acknowledged {
+            self.advance(at, at.unwrap_or(0));
+        }
+        Ok(acknowledged)
+    }
+
+    /// Tells how far the worker got (see [`Progress`]): the cursor is at an
+    /// event stamped `acknowledged`, and nothing followed is left before
+    /// `handled_before`. Neither figure goes back.
+    fn advance(&self, acknowledged: Option<u64>, handled_before: u64) {
+        self.progress.send_if_modified(|progress| {
+            let next = Progress {
+                acknowledged: progress.acknowledged.max(acknowledged),
+                handled_before: progress.handled_before.max(handled_before),
+            };
+            std::mem::replace(progress, next) != next
+        });
     }
 
     /// The latest matching event timestamp (whole seconds), refreshed at most
@@ -2134,11 +2232,20 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         after: Option<Value>,
         stable: Option<u64>,
     ) -> anyhow::Result<ProcessOutcome> {
+        // Everything read was acknowledged by now, so `after` is the cursor.
+        let at = after.as_ref().and_then(cursor_micros);
         let Some(stable) = stable else {
             // No watermark means the read was unbounded: a non-full chunk is a
-            // genuine drain.
+            // genuine drain. Such a store stamps each write apart, in commit
+            // order, so no event to come is stamped as the cursor's or
+            // before.
+            if let Some(at) = at {
+                self.advance(Some(at), at.saturating_add(1));
+            }
             return Ok(ProcessOutcome::Drained);
         };
+        // The read was bounded by the watermark and left nothing below it.
+        self.advance(at, stable);
 
         let probe = executor
             .read(
@@ -2395,6 +2502,11 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         // How a supervised worker stands while it runs: `Running`, or
         // `Restarting` from a pass that failed until one goes through.
         let (state_tx, state_rx) = tokio::sync::watch::channel(State::Running);
+        let progress_rx = self.progress.subscribe();
+        // The write generation the worker's last pass began at, while that
+        // pass found nothing left in the store and no other began: `None`
+        // otherwise.
+        let (rest_tx, rest_rx) = tokio::sync::watch::channel(None::<u64>);
 
         // No store has a say in this one: it fails a supervised start too.
         anyhow::ensure!(
@@ -2419,9 +2531,10 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
         };
         tracing::Span::current().record("subscription", self.resolved_key());
 
-        // What follows a claim: the write signal the worker wakes on and
-        // the question `Subscription::lag` asks, both by the routing key
-        // the claim resolved.
+        // What follows a claim: the write signal the worker wakes on, the
+        // question `Subscription::lag` asks and what
+        // `Subscription::handled_through` tells a worker at rest by, all by
+        // the routing key the claim resolved.
         let follow = |builder: &Self, executor: &E, read_aggregators: &Arc<[EventFilter]>| {
             // Watched with the filter the passes read with: a write that
             // holds no event of this subscription does not wake it.
@@ -2430,15 +2543,37 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                 routing_key: Some(builder.effective_routing_key()),
                 tenant: builder.tenant.clone(),
             });
-            (write_watch, builder.lag_probe(executor, read_aggregators))
+            let at_rest = write_watch
+                .clone()
+                .filter(|_| executor.hears_every_write())
+                .map(|writes| {
+                    let executor = executor.clone();
+                    AtRest {
+                        writes,
+                        stable: Box::new(move || {
+                            let executor = executor.clone();
+                            Box::pin(async move { executor.stable_timestamp().await })
+                        }),
+                    }
+                });
+            (
+                write_watch,
+                builder.lag_probe(executor, read_aggregators),
+                at_rest,
+            )
         };
         let lag_probe = Arc::new(std::sync::OnceLock::new());
+        let at_rest = Arc::new(std::sync::OnceLock::new());
         let mut write_watch = None;
         if let Some(read_aggregators) = &claimed {
-            let (watch, probe) = follow(&self, &executor, read_aggregators);
+            let (watch, probe, rest) = follow(&self, &executor, read_aggregators);
             write_watch = watch;
             let _ = lag_probe.set(probe);
+            if let Some(rest) = rest {
+                let _ = at_rest.set(rest);
+            }
         }
+        let worker_at_rest = at_rest.clone();
         let lag = LagProbe(Arc::new({
             let lag_probe = lag_probe.clone();
             move || match lag_probe.get() {
@@ -2556,15 +2691,24 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                     };
                     match claim {
                         Ok(read_aggregators) => {
-                            let (watch, probe) = follow(&self, &executor, &read_aggregators);
+                            let (watch, probe, rest) = follow(&self, &executor, &read_aggregators);
                             write_watch = watch;
                             let _ = lag_probe.set(probe);
+                            if let Some(rest) = rest {
+                                let _ = worker_at_rest.set(rest);
+                            }
                             claimed = Some(read_aggregators);
                         }
                         Err(err) => unclaimed = Some(err),
                     }
                 }
                 let read_aggregators = claimed.clone().unwrap_or_default();
+
+                // The writes signalled so far are the pass's to read: marked
+                // seen before it reads, so that a pass that finds nothing
+                // left says from which write on that holds.
+                let seen = write_watch.as_mut().map(|rx| *rx.borrow_and_update());
+                rest_tx.send_if_modified(|rest| rest.take().is_some());
 
                 let process_fut = async {
                     if let Some(err) = unclaimed {
@@ -2681,6 +2825,9 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                             ProcessOutcome::Gated { wait } => Some(wait),
                             _ => None,
                         };
+                        if gated.is_none() && seen.is_some() {
+                            rest_tx.send_replace(seen);
+                        }
                         // The pass went through: whatever held the worker
                         // up is past.
                         if !state_tx.borrow().is_running() {
@@ -2752,6 +2899,9 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
             stop_rx,
             state_rx,
             lag,
+            progress_rx,
+            rest_rx,
+            at_rest,
         })
     }
 
@@ -3187,6 +3337,11 @@ pub struct Subscription {
     stop_rx: tokio::sync::watch::Receiver<Option<StopReason>>,
     state_rx: tokio::sync::watch::Receiver<State>,
     lag: LagProbe,
+    progress_rx: tokio::sync::watch::Receiver<Progress>,
+    /// The write generation the worker rests at (see `start`).
+    rest_rx: tokio::sync::watch::Receiver<Option<u64>>,
+    /// Set once the worker claimed, over a store that tells of every write.
+    at_rest: Arc<std::sync::OnceLock<AtRest>>,
 }
 
 impl Subscription {
@@ -3250,7 +3405,9 @@ impl Subscription {
     /// acknowledgements too, where the lag an acknowledgement records keeps
     /// the last figure written: while a handler does not return, and after
     /// the worker stopped. Its cursor and two reads of one event each: meant
-    /// for a status page or a health check, not for a hot path.
+    /// for a status page or a health check, not for a hot path. What waits
+    /// for the subscription to get past an event asks
+    /// [`handled_through`](Self::handled_through), which reads nothing.
     ///
     /// ```rust,no_run
     /// # use std::time::Duration;
@@ -3266,6 +3423,133 @@ impl Subscription {
     /// ```
     pub async fn lag(&self) -> anyhow::Result<Lag> {
         (self.lag.0)().await
+    }
+
+    /// How far the worker got, as it tells it: a watch that moves with each
+    /// acknowledgement and at the end of each pass, at no read of the store
+    /// (see [`Progress`]).
+    ///
+    /// A worker at rest tells nothing: over a store with a stability
+    /// watermark, the figure of a subscription whose events stopped coming
+    /// stays where its last pass left it until it polls again.
+    /// [`handled_through`](Self::handled_through) sees through that.
+    pub fn progress(&self) -> tokio::sync::watch::Receiver<Progress> {
+        self.progress_rx.clone()
+    }
+
+    /// Waits until every event the subscription follows that is stamped at
+    /// `micros` ([`Event::timestamp_micros`](crate::Event::timestamp_micros))
+    /// or before was handled and acknowledged, reading nothing from the
+    /// store. Fails with the reason when the worker stopped first.
+    ///
+    /// For what shows a read model once it holds an event just written:
+    /// wait here with the event's stamp, on as many subscriptions as there
+    /// are, in place of asking each for its [`lag`](Self::lag) again and
+    /// again. A subscription that does not follow the event is past it as
+    /// soon as nothing it follows is left before it, so the caller need not
+    /// know which do.
+    ///
+    /// ```rust,no_run
+    /// # use std::time::Duration;
+    /// # use evento::subscription::{StopReason, Subscription};
+    /// # async fn run(read_models: &[Subscription], event: &evento::Event) {
+    /// let stamp = event.timestamp_micros();
+    /// let all = async {
+    ///     for read_model in read_models {
+    ///         read_model.handled_through(stamp).await?;
+    ///     }
+    ///     Ok::<_, StopReason>(())
+    /// };
+    /// if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(2), all).await {
+    ///     // Every read model holds the event.
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// It returns:
+    ///
+    /// - once the worker told as much ([`Progress::is_past`]): it
+    ///   acknowledged an event stamped later, or ended a pass that left
+    ///   nothing at or before `micros`;
+    /// - over a store whose signal tells of every write
+    ///   ([`Executor::hears_every_write`](crate::Executor::hears_every_write):
+    ///   an embedded store, a cluster node), while the worker rests on a
+    ///   pass that found nothing left and no write it follows was signalled
+    ///   since: once the stability watermark is past `micros`, or at once
+    ///   where there is none. The event must be in the store by then, as
+    ///   one whose write returned is; a stamp that names an event not
+    ///   written yet is passed as soon as the store is quiet.
+    ///
+    /// Over another store (a SQL database, a remote one) a subscription
+    /// whose events stopped coming passes `micros` at its next poll. It
+    /// waits for as long as it takes — on a handler that does not return,
+    /// for good: bound it with a timeout.
+    pub async fn handled_through(&self, micros: u64) -> Result<(), StopReason> {
+        let mut progress = self.progress_rx.clone();
+        let mut rest = self.rest_rx.clone();
+        loop {
+            if progress.borrow_and_update().is_past(micros) {
+                return Ok(());
+            }
+            if let Some(reason) = self.stop_reason() {
+                return Err(reason);
+            }
+            rest.borrow_and_update();
+            let wait = match self.rest(micros).await {
+                Rest::Past => return Ok(()),
+                Rest::Until(wait) => Some(wait),
+                Rest::Busy => None,
+            };
+            tokio::select! {
+                changed = progress.changed() => {
+                    // The worker is gone, and told all it had to.
+                    if changed.is_err() && !progress.borrow().is_past(micros) {
+                        return Err(self.stopped().await);
+                    }
+                }
+                _ = rest.changed() => {}
+                _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+                reason = self.stopped() => {
+                    if !progress.borrow().is_past(micros) {
+                        return Err(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the worker, at rest, says of `micros`, at no read of the store.
+    ///
+    /// A worker rests on a pass that found nothing left to handle in the
+    /// store. While no write it follows was signalled since that pass
+    /// began, over a store whose signal tells of every write, that still
+    /// holds of every event in the store: of each one below the stability
+    /// watermark, under which no other will come.
+    async fn rest(&self, micros: u64) -> Rest {
+        let Some(at_rest) = self.at_rest.get() else {
+            return Rest::Busy;
+        };
+        let Some(seen) = *self.rest_rx.borrow() else {
+            return Rest::Busy;
+        };
+        let quiet = || *self.rest_rx.borrow() == Some(seen) && *at_rest.writes.borrow() == seen;
+        if !quiet() {
+            return Rest::Busy;
+        }
+        let Ok(stable) = (at_rest.stable)().await else {
+            return Rest::Busy;
+        };
+        // A write signalled while the watermark was asked for may be one
+        // below it.
+        if !quiet() {
+            return Rest::Busy;
+        }
+        match stable {
+            Some(stable) if stable <= micros => Rest::Until(
+                Duration::from_micros(micros - stable).clamp(GATED_RETRY_MIN, GATED_RETRY_MAX),
+            ),
+            _ => Rest::Past,
+        }
     }
 
     /// Waits until the worker stops, and reports why.
@@ -3364,7 +3648,8 @@ impl<E: Executor, EV: AggregateEvent + Send + Sync> Handler<E> for SkipHandler<E
 mod tests {
     use super::{
         await_stop_reason, context, peek_stop_reason, shutdown_requested, AtomicBool, Context,
-        CursorStore, Fault, Handler, Lag, Ordering, State, StopReason, SubscriptionBuilder, Value,
+        CursorStore, Fault, Handler, Lag, Ordering, Progress, Rest, State, StopReason,
+        SubscriptionBuilder, Value,
     };
     use crate::cursor::{Args, ReadResult};
     use crate::{
@@ -4089,6 +4374,9 @@ mod tests {
         /// While set, the default routing key is not known (see
         /// [`Ledger::unreached`]).
         unreached: AtomicBool,
+        /// The stability watermark, in milliseconds; none while zero (see
+        /// [`Ledger::stable`]).
+        stable: std::sync::atomic::AtomicU64,
     }
 
     impl Ledger {
@@ -4114,6 +4402,7 @@ mod tests {
                 reads: AtomicUsize::new(0),
                 away: AtomicBool::new(false),
                 unreached: AtomicBool::new(false),
+                stable: Default::default(),
             }))
         }
 
@@ -4171,6 +4460,11 @@ mod tests {
             self
         }
 
+        /// Gives the store a stability watermark, or moves it.
+        fn stable(&self, millis: u64) {
+            self.0.stable.store(millis, Ordering::SeqCst);
+        }
+
         /// Whether the cursor is past every event.
         async fn drained(&self) -> bool {
             let after = self.0.cursor.lock().unwrap().clone();
@@ -4199,6 +4493,10 @@ mod tests {
         }
         fn hears_every_write(&self) -> bool {
             self.0.heard.load(Ordering::SeqCst)
+        }
+        async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {
+            let millis = self.0.stable.load(Ordering::SeqCst);
+            Ok((millis > 0).then_some(millis * 1_000))
         }
         fn write_watch_for(
             &self,
@@ -4235,11 +4533,15 @@ mod tests {
             _routing_key: Option<RoutingKey>,
             _tenant: TenantFilter,
             args: Args,
-            _to_micros: Option<u64>,
+            to_micros: Option<u64>,
         ) -> anyhow::Result<ReadResult<Event>> {
             self.0.reads.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(!self.0.away.load(Ordering::SeqCst), "the store is away");
-            let events = self.matching(aggregators.as_deref()).cloned().collect();
+            let events = self
+                .matching(aggregators.as_deref())
+                .filter(|event| to_micros.is_none_or(|bound| event.timestamp_micros() < bound))
+                .cloned()
+                .collect();
             Ok(crate::cursor::Reader::new(events).args(args).execute()?)
         }
         async fn latest_timestamp(
@@ -4780,6 +5082,7 @@ mod tests {
             reads: AtomicUsize::new(0),
             away: AtomicBool::new(false),
             unreached: AtomicBool::new(false),
+            stable: Default::default(),
         }));
         let mut builder = Flaky::default().builder("sagas");
 
@@ -4886,6 +5189,189 @@ mod tests {
             }
         );
 
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #626: the worker tells how far it got as it acknowledges, and
+    /// what waits for it to pass an event reads nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_tells_how_far_it_got_without_a_read() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(4);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let subscription = SubscriptionBuilder::new("sagas")
+            .handler(Stuck {
+                on: "thing-2",
+                entered: entered.clone(),
+            })
+            .ack_every(1)
+            .shutdown_grace(Duration::from_millis(10))
+            .start(&store)
+            .await
+            .unwrap();
+        entered.notified().await;
+        let reads = store.reads();
+
+        assert_eq!(
+            *subscription.progress().borrow(),
+            Progress {
+                acknowledged: Some(2_000_000),
+                handled_before: 2_000_000,
+            },
+            "thing-1 (2 s) is acknowledged, and another event of its stamp could follow"
+        );
+        subscription.handled_through(1_000_000).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            subscription.handled_through(2_000_000),
+        )
+        .await
+        .expect_err("thing-2 never returns");
+        assert_eq!(store.reads(), reads, "asking reads nothing");
+
+        subscription.stop();
+        let reason = subscription.handled_through(3_000_000).await.unwrap_err();
+        assert!(matches!(reason, StopReason::Shutdown), "{reason}");
+    }
+
+    /// Issue #626: on a store that stamps each write apart, the end of a
+    /// pass that left nothing puts the worker past its cursor's event.
+    #[tokio::test(start_paused = true)]
+    async fn a_drained_pass_is_past_the_event_of_its_cursor() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(3);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .start(&store)
+            .await
+            .unwrap();
+
+        subscription.handled_through(3_000_000).await.unwrap();
+        assert_eq!(
+            *subscription.progress().borrow(),
+            Progress {
+                acknowledged: Some(3_000_000),
+                handled_before: 3_000_001,
+            }
+        );
+        // Nothing says the store holds no event stamped later.
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            subscription.handled_through(4_000_000),
+        )
+        .await
+        .expect_err("no event past 3 s was handled");
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #626: under a stability watermark a pass that left nothing
+    /// below it says so, whether or not it found an event, and the events
+    /// held back are passed once the watermark lets them through.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_under_a_watermark_is_past_all_below_it() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(3);
+        store.stable(2_500);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .start(&store)
+            .await
+            .unwrap();
+
+        subscription.handled_through(2_499_000).await.unwrap();
+        assert_eq!(
+            *subscription.progress().borrow(),
+            Progress {
+                acknowledged: Some(2_000_000),
+                handled_before: 2_500_000,
+            }
+        );
+        {
+            let waiting = subscription.handled_through(3_000_000);
+            tokio::pin!(waiting);
+            tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                .await
+                .expect_err("thing-2 (3 s) is above the watermark");
+
+            store.stable(10_000);
+            waiting.await.unwrap();
+        }
+        subscription.handled_through(9_999_000).await.unwrap();
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #626: a subscription whose events stopped coming is asked
+    /// about an event it does not follow. Over a store that tells of every
+    /// write, its worker at rest is past it as soon as the watermark is,
+    /// with no pass and no read.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_at_rest_is_past_what_it_does_not_follow() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(2).heard();
+        store.stable(5_000);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .poll_interval(Duration::from_secs(3600))
+            .start(&store)
+            .await
+            .unwrap();
+        settle().await;
+        let reads = store.reads();
+
+        // An event of another aggregate lands at 7 s: no pass follows.
+        store.wrote("test/Other", "Happened");
+        {
+            let waiting = subscription.handled_through(7_000_000);
+            tokio::pin!(waiting);
+            tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                .await
+                .expect_err("the watermark is at 5 s");
+            store.stable(7_001);
+            waiting.await.unwrap();
+        }
+        assert_eq!(store.reads(), reads, "no pass and no read");
+        assert_eq!(
+            subscription.progress().borrow().handled_before,
+            5_000_000,
+            "the worker told nothing more"
+        );
+
+        // A write it follows ends the rest until its pass is over.
+        store.stable(20_000);
+        store.wrote("test/Thing", "Happened");
+        assert!(matches!(subscription.rest(8_000_000).await, Rest::Busy));
+        subscription.handled_through(8_000_000).await.unwrap();
+        assert_eq!(subscription.progress().borrow().handled_before, 20_000_000);
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #626: without a watermark, a worker at rest over a store that
+    /// tells of every write has handled all there is.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_at_rest_over_an_embedded_store_is_past_all_of_it() {
+        let _unlogged = unlogged().await;
+        let heard = Ledger::of(2).heard();
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .start(&heard)
+            .await
+            .unwrap();
+        settle().await;
+        subscription.handled_through(60_000_000).await.unwrap();
+        subscription.shutdown().await.unwrap();
+
+        // A store another process may write to is not known to be quiet.
+        let shared = Ledger::of(2);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .start(&shared)
+            .await
+            .unwrap();
+        settle().await;
+        assert!(matches!(subscription.rest(60_000_000).await, Rest::Busy));
         subscription.shutdown().await.unwrap();
     }
 

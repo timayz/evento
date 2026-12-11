@@ -522,6 +522,14 @@ sub.shutdown().await?;
   age, `.is_caught_up()`). An event it does not follow never counts, and a handler that never
   returns shows as `waiting()` growing. `builder.lag(exec)` answers for one not running here.
   Use it for health checks instead of comparing a cursor with the store's newest event.
+- `sub.handled_through(event.timestamp_micros()).await` → `Result<(), StopReason>`: waits until
+  every event the subscription follows stamped there or before was handled, with **no store
+  read** (`lag()` costs a cursor read and two event reads a call). Use it, not a `lag()` loop,
+  to wait for read models to hold an event just written; ask every read model, one that does
+  not follow the event passes as soon as nothing it follows is left before it (cluster node:
+  once the stability watermark is past the stamp; embedded store: at once; SQL/remote: at its
+  next poll). Wrap in a timeout. `sub.progress()` is the watch behind it:
+  `Progress { acknowledged, handled_before }`, `.is_past(micros)`.
 - `.strict()` fails on an unhandled event; `.continue_on_error()` keeps going after a handler error.
 - `.dead_letter()` (with `.retry(n)`) is the saga mode between the two: a handler error is retried
   on that event with back-off, then the event is recorded as a `DeadLetter` beside the cursor,

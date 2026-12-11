@@ -127,7 +127,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use evento_core::cursor::{Cursor as _, Value};
-use evento_core::subscription::{Lag, State, Subscription, SubscriptionBuilder};
+use evento_core::subscription::{
+    Lag, Progress, State, StopReason, Subscription, SubscriptionBuilder,
+};
 use evento_core::{Event, Executor};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -172,6 +174,20 @@ impl CoveredSubscription {
     /// ([`Subscription::lag`]).
     pub async fn lag(&self) -> anyhow::Result<Lag> {
         self.subscription.lag().await
+    }
+
+    /// How far its worker got, as it tells it
+    /// ([`Subscription::progress`]).
+    pub fn progress(&self) -> watch::Receiver<Progress> {
+        self.subscription.progress()
+    }
+
+    /// Waits until it handled every event it follows stamped at `micros`
+    /// or before, at no read of the store
+    /// ([`Subscription::handled_through`]). Fails with the reason when its
+    /// worker stopped first, as it does once the key is handed back.
+    pub async fn handled_through(&self, micros: u64) -> Result<(), StopReason> {
+        self.subscription.handled_through(micros).await
     }
 }
 
