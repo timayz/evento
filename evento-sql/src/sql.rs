@@ -2,7 +2,10 @@
 
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -282,10 +285,28 @@ pub type RwSqlite = evento_core::Rw<Sqlite, Sqlite>;
 /// duration of a single event INSERT (plus replica lag when reading from a
 /// replica via `Rw`); subscription end-to-end latency grows by roughly the
 /// margin.
+///
+/// # The writes of other processes
+///
+/// A write through this executor or a clone wakes the subscriptions that
+/// follow its events at once. What another process wrote, the executor finds
+/// itself: while a subscription watches it, one task reads the events that
+/// came under the watermark since its last read, every
+/// [`poll_interval`](Self::poll_interval) (default 1s), and wakes the
+/// subscriptions that follow them. So the executor
+/// [`hears_every_write`](Executor::hears_every_write), an idle subscription
+/// reads nothing but its own far rarer poll, and a store with a hundred
+/// subscriptions is polled as often as a store with one (#627). The task
+/// starts with the first watcher, on the Tokio runtime it watches from, and
+/// stops within a tick of the last one leaving.
 pub struct Sql<DB: Database> {
     pub(crate) pool: Pool<DB>,
     write_watch: evento_core::WriteSignal,
     stable_margin: Duration,
+    poll_interval: Duration,
+    /// The poll that tells `write_watch` of what other processes wrote,
+    /// shared across clones: one for all of them.
+    poller: Arc<Poller>,
     /// Last DB-server clock sample: (when it was taken locally, DB `now()` in
     /// microseconds). Shared across clones so one re-sample per TTL serves
     /// every subscription on this executor.
@@ -294,6 +315,26 @@ pub struct Sql<DB: Database> {
 
 /// Default stability margin for [`Sql::stable_margin`].
 const DEFAULT_STABLE_MARGIN: Duration = Duration::from_secs(1);
+
+/// Default tick of the poll for the writes of other processes
+/// ([`Sql::poll_interval`]).
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The most events one poll reads to pick the watchers to wake: past it,
+/// it wakes them all.
+const POLL_LIMIT: u64 = 1000;
+
+/// The poll of a [`Sql`] executor for the writes of other processes.
+#[derive(Debug, Default)]
+struct Poller {
+    /// Whether the task runs. Taken to start it and by the task to stop, so
+    /// that a watcher that comes as the last one leaves finds it running or
+    /// starts another.
+    running: Mutex<bool>,
+    /// The stamp, in microseconds, the last poll read up to: every event
+    /// below it was told to its watchers. `0` while no poll went through.
+    heard: AtomicU64,
+}
 
 /// Rows per `INSERT` into the event table: eleven bound values each keeps a
 /// statement well under every backend's bound-value cap (SQLite: 32766).
@@ -314,6 +355,22 @@ impl<DB: Database> Sql<DB> {
     /// commit can land below an already-acknowledged cursor and be skipped.
     pub fn stable_margin(mut self, v: Duration) -> Self {
         self.stable_margin = v;
+        self
+    }
+
+    /// Sets how often the executor looks for the events other processes
+    /// wrote, to wake the subscriptions that follow them (default 1s).
+    ///
+    /// One read of the store per tick, whatever the number of
+    /// subscriptions, and none while nothing watches. An event of another
+    /// process reaches its subscriptions within this interval of becoming
+    /// stable; a write through this executor wakes them without it.
+    ///
+    /// Set it, like [`stable_margin`](Self::stable_margin), before the
+    /// executor is cloned and watched: the poll runs with the settings of
+    /// the clone that started it.
+    pub fn poll_interval(mut self, v: Duration) -> Self {
+        self.poll_interval = v.max(Duration::from_millis(1));
         self
     }
 
@@ -498,6 +555,47 @@ fn read_reader(
         })
         .collect();
     Reader::arms(statements)
+}
+
+/// The statement of the poll for the writes of other processes: what
+/// [`WriteInterest::matches`](evento_core::WriteInterest::matches) reads of
+/// the events stamped in `[from, to)` milliseconds, one more than
+/// [`POLL_LIMIT`] at most. A range of `idx_event_cursor`, in no order: the
+/// poll only picks watchers.
+fn heard_statement(from: u64, to: u64) -> SelectStatement {
+    let (from_secs, from_subsec) = ((from / 1_000) as i64, (from % 1_000) as i64);
+    let (to_secs, to_subsec) = ((to / 1_000) as i64, (to % 1_000) as i64);
+    // As in `read_reader`, the leading term of each bound is the half the
+    // planners take as an index bound.
+    Query::select()
+        .columns([
+            Event::AggregatorType,
+            Event::AggregatorId,
+            Event::Name,
+            Event::RoutingKey,
+            Event::Tenant,
+        ])
+        .from(Event::Table)
+        .and_where(
+            Expr::col(Event::Timestamp).gte(from_secs).and(
+                Expr::col(Event::Timestamp)
+                    .gt(from_secs)
+                    .or(Expr::col(Event::Timestamp)
+                        .eq(from_secs)
+                        .and(Expr::col(Event::TimestampSubsec).gte(from_subsec))),
+            ),
+        )
+        .and_where(
+            Expr::col(Event::Timestamp).lte(to_secs).and(
+                Expr::col(Event::Timestamp)
+                    .lt(to_secs)
+                    .or(Expr::col(Event::Timestamp)
+                        .eq(to_secs)
+                        .and(Expr::col(Event::TimestampSubsec).lt(to_subsec))),
+            ),
+        )
+        .limit(POLL_LIMIT + 1)
+        .to_owned()
 }
 
 /// The statement of [`Executor::latest_timestamp`]: `MAX(timestamp)` under the
@@ -823,14 +921,33 @@ where
     }
 
     fn write_watch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
-        Some(self.write_watch.subscribe())
+        let watch = self.write_watch.subscribe();
+        self.start_poll();
+        Some(watch)
     }
 
     fn write_watch_for(
         &self,
         interest: &evento_core::WriteInterest,
     ) -> Option<tokio::sync::watch::Receiver<u64>> {
-        Some(self.write_watch.subscribe_to(interest.clone()))
+        // Watched before the poll is looked at: it stops on a signal nobody
+        // watches.
+        let watch = self.write_watch.subscribe_to(interest.clone());
+        self.start_poll();
+        Some(watch)
+    }
+
+    fn hears_every_write(&self) -> bool {
+        // Its own writes as they commit, and those of other processes at
+        // the poll.
+        true
+    }
+
+    async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+        // What another process wrote is told at the poll, not as it
+        // commits: the signal is done with the stamps the last poll read up
+        // to, and with none while no poll went through.
+        Ok(Some(self.poller.heard.load(Ordering::Acquire)))
     }
 
     async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {
@@ -1309,6 +1426,131 @@ where
     }
 }
 
+impl<DB> Sql<DB>
+where
+    DB: Database,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    sea_query_sqlx::SqlxValues: sqlx::IntoArguments<DB>,
+    String: for<'r> sqlx::Decode<'r, DB> + sqlx::Type<DB>,
+    bool: for<'r> sqlx::Decode<'r, DB> + sqlx::Type<DB>,
+    Vec<u8>: for<'r> sqlx::Decode<'r, DB> + sqlx::Type<DB>,
+    i64: for<'r> sqlx::Decode<'r, DB> + sqlx::Type<DB>,
+    usize: sqlx::ColumnIndex<DB::Row>,
+    SqlEvent: for<'r> sqlx::FromRow<'r, DB::Row>,
+    DB::QueryResult: RowsAffected,
+{
+    /// Starts the poll for the writes of other processes unless it runs.
+    ///
+    /// Outside a Tokio runtime there is nothing to run it on: the watcher
+    /// is left with the writes of this executor and its own poll.
+    fn start_poll(&self) {
+        let mut running = self.poller.running.lock().expect("poller poisoned");
+        if *running {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        *running = true;
+        let store = self.clone();
+        runtime.spawn(async move { store.poll().await });
+    }
+
+    /// Tells the write signal of what other processes wrote, every
+    /// `poll_interval`, until nobody watches it.
+    async fn poll(self) {
+        let mut ticks = tokio::time::interval(self.poll_interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            {
+                let mut running = self.poller.running.lock().expect("poller poisoned");
+                if !self.write_watch.is_watched() || self.pool.is_closed() {
+                    self.poller.heard.store(0, Ordering::Release);
+                    *running = false;
+                    return;
+                }
+            }
+            // A poll that failed is made again at the next tick, from where
+            // the last one got to: the subscriptions, which read the same
+            // database, say what is wrong with it.
+            let _ = self.poll_once().await;
+        }
+    }
+
+    /// One poll: wakes the watchers of the events that came under the
+    /// stability watermark since the last one.
+    ///
+    /// Read by stamp and not as they commit: an event is looked for once,
+    /// when no other can come below it, and a subscription woken any sooner
+    /// could not handle it. One written through this executor was told at
+    /// its commit and is told again here: a pass for nothing, one per tick
+    /// at most.
+    async fn poll_once(&self) -> anyhow::Result<()> {
+        let Some(stable) = self.stable_timestamp().await? else {
+            return Ok(());
+        };
+        let heard = self.poller.heard.load(Ordering::Acquire);
+        if heard == 0 {
+            // The first poll has no stamp to read from. Every event below
+            // the watermark is committed, so a pass that begins from here
+            // on reads it or finds it past its own watermark: every watcher
+            // is woken to begin one, and the events at the watermark or
+            // above are the next polls'.
+            self.write_watch.fire_all();
+            self.poller
+                .heard
+                .store(Ord::max(stable, 1), Ordering::Release);
+            return Ok(());
+        }
+        // The watermark is derived from a sample of the database clock, and
+        // a new sample may set it back a little.
+        if stable <= heard {
+            return Ok(());
+        }
+
+        // A stamp is in milliseconds: one is below a bound in microseconds
+        // when it is below that bound rounded up.
+        let (from, to) = (heard.div_ceil(1_000), stable.div_ceil(1_000));
+        if from < to {
+            let (sql, values) = build_sqlx::<DB, _>(&heard_statement(from, to));
+            let rows =
+                sqlx::query_as_with::<DB, HeardRow, _>(sqlx::AssertSqlSafe(sql.as_str()), values)
+                    .fetch_all(&self.pool)
+                    .await?;
+            if rows.len() as u64 > POLL_LIMIT {
+                // More than is worth matching: every watcher reads.
+                self.write_watch.fire_all();
+            } else if !rows.is_empty() {
+                let events: Vec<_> = rows
+                    .into_iter()
+                    .map(
+                        |(aggregate_type, aggregate_id, name, routing_key, tenant)| {
+                            evento_core::Event {
+                                aggregate_type,
+                                aggregate_id,
+                                name,
+                                routing_key,
+                                tenant,
+                                ..Default::default()
+                            }
+                        },
+                    )
+                    .collect();
+                self.write_watch.prepare(&events).fire();
+            }
+        }
+        // Fired first: who reads this bound and finds its signal quiet was
+        // told of all there is below it.
+        self.poller.heard.store(stable, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// A row of [`heard_statement`]: aggregate type, aggregate id, name, routing
+/// key and tenant.
+type HeardRow = (String, String, String, Option<String>, String);
+
 impl<D: Database> Clone for Sql<D> {
     fn clone(&self) -> Self {
         // `watch::Sender` clones share the same channel, so all clones of this
@@ -1317,6 +1559,8 @@ impl<D: Database> Clone for Sql<D> {
             pool: self.pool.clone(),
             write_watch: self.write_watch.clone(),
             stable_margin: self.stable_margin,
+            poll_interval: self.poll_interval,
+            poller: self.poller.clone(),
             clock_sample: self.clock_sample.clone(),
         }
     }
@@ -1324,18 +1568,22 @@ impl<D: Database> Clone for Sql<D> {
 
 impl<D: Database> From<Pool<D>> for Sql<D> {
     /// Builds an executor with a fresh write-wake channel and the default
-    /// [`stable_margin`](Sql::stable_margin).
+    /// [`stable_margin`](Sql::stable_margin) and
+    /// [`poll_interval`](Sql::poll_interval).
     ///
     /// Note: two executors built from the same pool via separate `.into()`
     /// calls do **not** share the wake channel — a subscription started on one
-    /// is not woken by writes through the other and falls back to its poll
-    /// interval. Build once and [`Clone`] (clones share the channel) when
-    /// low-latency wakeups matter.
+    /// is not woken by writes through the other as they commit, only when
+    /// its executor's poll finds them, like the writes of another process,
+    /// and each executor runs a poll of its own. Build once and [`Clone`]
+    /// (clones share the channel and the poll).
     fn from(value: Pool<D>) -> Self {
         Self {
             pool: value,
             write_watch: evento_core::WriteSignal::new(),
             stable_margin: DEFAULT_STABLE_MARGIN,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            poller: Arc::default(),
             clock_sample: Arc::new(Mutex::new(None)),
         }
     }
@@ -2053,6 +2301,23 @@ mod tests {
         assert_eq!(
             plan(&store, &statement).await?,
             vec!["SCAN event USING INDEX idx_event_cursor"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_poll_seeks_the_stamps_it_reads() -> anyhow::Result<()> {
+        let store = store().await?;
+        let plan = plan(
+            &store,
+            &heard_statement(1_700_000_000_250, 1_700_000_001_250),
+        )
+        .await?;
+        assert_no_scan(&plan);
+        assert_eq!(
+            count(&plan, "idx_event_cursor (timestamp>? AND timestamp<?)"),
+            1,
+            "{plan:#?}"
         );
         Ok(())
     }
