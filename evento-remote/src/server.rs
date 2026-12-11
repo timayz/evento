@@ -27,6 +27,13 @@
 //! spurious wakeup costs one empty poll. On a connection serving a tenant a
 //! watch follows that tenant's writes alone.
 //!
+//! The `Hello` reply says whether the executor's signal tells of every write
+//! to its store (`Executor::hears_every_write`): the client then says the
+//! same of itself, and its subscriptions poll far less often. What tells a
+//! client that the notifies it has taken in are all there are to take is a
+//! [`Request::HeardTimestamp`]: it is answered after the notify of every
+//! watch a write signalled by then wakes, on the same connection.
+//!
 //! A session may serve one tenant ([`Session::tenant`]): every request on the
 //! connection then acts in that tenant, whatever tenant it names, and the
 //! requests that would reach past it are refused.
@@ -34,6 +41,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +79,39 @@ const MAX_WATCHES_PER_CONNECTION: usize = 65_536;
 /// names them in a [`ServerFrame::Notify`]. A watch that finds it full waits:
 /// the writes that land meanwhile are covered by the one notify that follows.
 const WOKEN_CAPACITY: usize = 1024;
+
+/// What a connection's notifier is handed, in the order it tells the client.
+enum Woken {
+    /// A watch to name in a [`ServerFrame::Notify`].
+    Watch(u64),
+    /// The answer to the [`Request::HeardTimestamp`] `id`, sent after a
+    /// notify naming `watches` — the ones a write signalled before `heard`
+    /// was read wakes and no [`Woken::Watch`] queued ahead names.
+    Heard {
+        id: u64,
+        watches: Vec<u64>,
+        heard: Result<Option<u64>, String>,
+    },
+}
+
+/// A watch of a connection.
+struct Watched {
+    /// The task that queues the watch when a write it follows lands.
+    task: AbortHandle,
+    /// The executor's signal, as the task sees it.
+    signal: watch::Receiver<u64>,
+    /// One past the generation of the signal the task last queued the watch
+    /// for; `0` until it queued it once.
+    queued: Arc<AtomicU64>,
+}
+
+impl Watched {
+    /// Whether the signal fired and the task has not queued the watch for
+    /// it yet.
+    fn unqueued(&self) -> bool {
+        self.queued.load(Ordering::Acquire) != self.signal.borrow().wrapping_add(1)
+    }
+}
 
 /// A dialer that never completes the TLS handshake, or never sends `Hello`,
 /// must not pin a task forever.
@@ -584,6 +625,7 @@ async fn connection<R: Resolver>(
     } = session;
     let hello_ok = HelloOk {
         default_routing_key: executor.default_routing_key().map(str::to_owned),
+        hears_every_write: executor.hears_every_write(),
     };
     let frame = ServerFrame::Response {
         id: hello_id,
@@ -602,8 +644,11 @@ async fn connection<R: Resolver>(
     // The watches of the connection, by the client's id: each a task that
     // queues its id when a write it follows lands. The notifier turns what
     // is queued into one frame.
-    let mut watches: HashMap<u64, AbortHandle> = HashMap::new();
-    let (woken_tx, mut woken_rx) = mpsc::channel::<u64>(WOKEN_CAPACITY);
+    let mut watches: HashMap<u64, Watched> = HashMap::new();
+    // A watch was refused: its watcher is told of no write, and the
+    // connection no longer answers for what its notifies told.
+    let mut unwatched = false;
+    let (woken_tx, mut woken_rx) = mpsc::channel::<Woken>(WOKEN_CAPACITY);
     let notifier = {
         let out_tx = out_tx.clone();
         let executor = executor.clone();
@@ -612,23 +657,49 @@ async fn connection<R: Resolver>(
             loop {
                 tokio::select! {
                     woken = woken_rx.recv() => {
-                        let Some(watch) = woken else { break };
                         // One write often wakes several watches: name them
-                        // together.
-                        let mut woken = vec![watch];
-                        while let Ok(watch) = woken_rx.try_recv() {
-                            if !woken.contains(&watch) {
-                                woken.push(watch);
+                        // together, up to an answer that must follow them.
+                        let mut next = woken;
+                        let mut woken = Vec::new();
+                        let mut answer = None;
+                        while let Some(item) = next {
+                            match item {
+                                Woken::Watch(watch) => {
+                                    if !woken.contains(&watch) {
+                                        woken.push(watch);
+                                    }
+                                }
+                                Woken::Heard { id, watches, heard } => {
+                                    woken.extend(watches);
+                                    answer = Some((id, heard));
+                                    break;
+                                }
                             }
+                            next = woken_rx.try_recv().ok();
+                        }
+                        if woken.is_empty() && answer.is_none() {
+                            break; // the connection is gone
                         }
                         let stable_timestamp =
                             executor.stable_timestamp().await.ok().flatten();
-                        let frame = ServerFrame::Notify {
-                            watches: woken,
-                            stable_timestamp,
-                        };
-                        if out_tx.send(frame).await.is_err() {
-                            break;
+                        if !woken.is_empty() {
+                            let frame = ServerFrame::Notify {
+                                watches: woken,
+                                stable_timestamp,
+                            };
+                            if out_tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        if let Some((id, heard)) = answer {
+                            let frame = ServerFrame::Response {
+                                id,
+                                response: Response::HeardTimestamp(heard),
+                                stable_timestamp,
+                            };
+                            if out_tx.send(frame).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     _ = shutdown.changed() => break,
@@ -678,9 +749,10 @@ async fn connection<R: Resolver>(
                 // An id registered twice is the client's mistake; the later
                 // filter replaces the earlier.
                 if let Some(replaced) = watches.remove(&watch) {
-                    replaced.abort();
+                    replaced.task.abort();
                 }
                 if watches.len() >= MAX_WATCHES_PER_CONNECTION {
+                    unwatched = true;
                     tracing::warn!(
                         %peer,
                         max = MAX_WATCHES_PER_CONNECTION,
@@ -692,23 +764,41 @@ async fn connection<R: Resolver>(
                 let mut rx = executor
                     .write_watch_for(&interest)
                     .unwrap_or_else(|| bump.subscribe_to(interest));
+                let signal = rx.clone();
+                let queued = Arc::new(AtomicU64::new(0));
                 let woken_tx = woken_tx.clone();
-                let task = tokio::spawn(async move {
-                    // Named once before any write: the watcher reads what
-                    // was written before the watch was in place.
-                    while woken_tx.send(watch).await.is_ok() {
-                        if rx.changed().await.is_err() {
-                            break;
+                let task = tokio::spawn({
+                    let queued = Arc::clone(&queued);
+                    async move {
+                        // Named once before any write: the watcher reads
+                        // what was written before the watch was in place.
+                        loop {
+                            let seen = *rx.borrow_and_update();
+                            if woken_tx.send(Woken::Watch(watch)).await.is_err() {
+                                break;
+                            }
+                            // Said once the watch is in the queue: until
+                            // then a `HeardTimestamp` names it itself.
+                            queued.store(seen.wrapping_add(1), Ordering::Release);
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
                         }
-                        rx.borrow_and_update();
                     }
                 });
-                watches.insert(watch, task.abort_handle());
+                watches.insert(
+                    watch,
+                    Watched {
+                        task: task.abort_handle(),
+                        signal,
+                        queued,
+                    },
+                );
                 continue;
             }
             ClientFrame::Unwatch { watch } => {
                 if let Some(dropped) = watches.remove(&watch) {
-                    dropped.abort();
+                    dropped.task.abort();
                 }
                 continue;
             }
@@ -723,6 +813,31 @@ async fn connection<R: Resolver>(
                 stable_timestamp: executor.stable_timestamp().await.ok().flatten(),
             };
             if out_tx.send(frame).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        // Answered by the notifier, behind the notifies of the writes the
+        // answer covers: the stamp is read first, so every write below it
+        // has fired its signal, and a watch it wakes is either queued ahead
+        // or named here.
+        if let Request::HeardTimestamp = request {
+            let heard = if unwatched {
+                Err("a watch of this connection was refused".to_owned())
+            } else {
+                err_string(executor.heard_timestamp().await)
+            };
+            let watches = watches
+                .iter()
+                .filter(|(_, watched)| watched.unqueued())
+                .map(|(watch, _)| *watch)
+                .collect();
+            if woken_tx
+                .send(Woken::Heard { id, watches, heard })
+                .await
+                .is_err()
+            {
                 break;
             }
             continue;
@@ -751,7 +866,7 @@ async fn connection<R: Resolver>(
 
     notifier.abort();
     for (_, watch) in watches {
-        watch.abort();
+        watch.task.abort();
     }
     drop(out_tx);
     let _ = writer.await;
@@ -778,7 +893,7 @@ fn subscribers_refused<T>() -> Result<T, String> {
 /// tenant (see [`Session::tenant`]).
 fn confine(request: &mut Request, tenant: &str) -> Option<Response> {
     match request {
-        Request::Hello { .. } => None,
+        Request::Hello { .. } | Request::HeardTimestamp => None,
         Request::Write { events } => {
             for event in events {
                 event.tenant = tenant.to_owned();
@@ -857,7 +972,9 @@ async fn handle<E: Executor>(
 /// Serves one request with the session's executor, its tenants as given.
 async fn dispatch<E: Executor>(executor: &E, request: Request) -> Response {
     match request {
-        Request::Hello { .. } => unreachable!("Hello is answered inline by the read loop"),
+        Request::Hello { .. } | Request::HeardTimestamp => {
+            unreachable!("answered inline by the read loop")
+        }
         Request::Write { events } => Response::Write(
             executor
                 .write(events)
@@ -1295,6 +1412,90 @@ mod watch_tests {
         assert_eq!(notified(&mut wire).await, [1]);
         store.write(vec![event("test/Card", "c1")]).await.unwrap();
         assert_eq!(notified(&mut wire).await, [3]);
+    }
+
+    /// The frames up to the response `id`: the watches named on the way,
+    /// and the response.
+    async fn answered(wire: &mut Wire, id: u64) -> (Vec<u64>, Response) {
+        let mut named = Vec::new();
+        loop {
+            match next(wire).await {
+                ServerFrame::Notify { watches, .. } => named.extend(watches),
+                ServerFrame::Response {
+                    id: answered,
+                    response,
+                    ..
+                } if answered == id => return (named, response),
+                ServerFrame::Response { .. } => {}
+            }
+        }
+    }
+
+    /// Issue #628: the `Hello` reply says that the store hears every write,
+    /// and a `HeardTimestamp` is answered behind the notify of every watch
+    /// a write that returned wakes, and of a watch registered just before.
+    #[tokio::test]
+    async fn a_heard_timestamp_is_answered_behind_the_notifies_it_covers() {
+        let store = evento_fjall::Fjall::temporary().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = serve(listener, store.clone());
+        let mut wire = dial(addr).await;
+        send(
+            &mut wire,
+            ClientFrame::Request {
+                id: 0,
+                request: Request::Hello { token: None },
+            },
+        )
+        .await;
+        let (_, hello) = answered(&mut wire, 0).await;
+        assert!(
+            matches!(
+                &hello,
+                Response::Hello(Ok(HelloOk {
+                    hears_every_write: true,
+                    ..
+                }))
+            ),
+            "{hello:?}"
+        );
+
+        let heard = |id| ClientFrame::Request {
+            id,
+            request: Request::HeardTimestamp,
+        };
+        send(&mut wire, watch(1, "test/Account")).await;
+        send(&mut wire, watch(2, "test/Card")).await;
+        send(&mut wire, heard(1)).await;
+        let (mut named, response) = answered(&mut wire, 1).await;
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(named, [1, 2], "a watch is named before the answer");
+        assert!(
+            matches!(response, Response::HeardTimestamp(Ok(_))),
+            "{response:?}"
+        );
+
+        // Nothing was written: nothing is named, once the watches' own
+        // tasks have named them too (a watch may be named twice).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(&mut wire, heard(2)).await;
+        answered(&mut wire, 2).await;
+        send(&mut wire, heard(3)).await;
+        assert_eq!(answered(&mut wire, 3).await.0, [0u64; 0]);
+
+        for round in 0..200u64 {
+            store
+                .write(vec![event("test/Account", &format!("a{round}"))])
+                .await
+                .unwrap();
+            let id = 4 + round;
+            send(&mut wire, heard(id)).await;
+            let (mut named, _) = answered(&mut wire, id).await;
+            named.dedup();
+            assert_eq!(named, [1], "round {round}");
+        }
     }
 }
 

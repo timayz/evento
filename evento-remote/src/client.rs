@@ -32,6 +32,17 @@
 //! at the start and once after every reconnect, and reads what it could have
 //! missed.
 //!
+//! Where the server's store hears every write
+//! ([`Executor::hears_every_write`]: an embedded store, a cluster node, a SQL
+//! database), its `Hello` says so and the client says the same: those frames
+//! tell of every event, and a subscription left to its default polls every
+//! 5 s instead of every second. A client built before its server answered
+//! says `false` until the first `Hello`; a supervised subscription started
+//! meanwhile takes the slower pace once it reaches the store.
+//! [`Executor::heard_timestamp`] is one small round trip, on the connection
+//! of the watches: the server answers it behind the notify of every write it
+//! covers.
+//!
 //! **At-most-once semantics.** A request in flight when the connection drops
 //! fails at the caller, but may still have executed on the server — a retried
 //! `write` can then surface `InvalidOriginalVersion`. This is the same
@@ -154,6 +165,10 @@ impl Backoff {
 }
 /// Correlation id of the per-connection `Hello` exchange; regular ids start at 1.
 const HELLO_ID: u64 = 0;
+/// The connection of the pool that carries the watches: a watch is a
+/// level-triggered wakeup, registering it on every connection would add
+/// nothing.
+const WATCH_LANE: usize = 0;
 /// Capacity of each connection's outbound request queue.
 const REQ_CAPACITY: usize = 1024;
 /// Capacity of the per-connection encoded-frame queue feeding the writer task.
@@ -252,10 +267,10 @@ struct Link {
     /// The size of the pool.
     lanes: usize,
     status: watch::Sender<Status>,
-    /// Fixed at server executor construction; kept from the first `Hello`
-    /// answered and never replaced (it is borrowed as `&str`, so it must
-    /// stay fixed). Unset until then.
-    default_routing_key: OnceLock<Option<String>>,
+    /// What the first `Hello` answered brought: fixed at server executor
+    /// construction, kept and never replaced (the routing key is borrowed
+    /// as `&str`, so it must stay fixed). Unset until then.
+    hello: OnceLock<HelloOk>,
 }
 
 impl Link {
@@ -280,7 +295,7 @@ impl Link {
         if status.refused {
             return Err(refused());
         }
-        if self.default_routing_key.get().is_none() {
+        if self.hello.get().is_none() {
             return Err(anyhow::Error::new(NotConnected {
                 error: status.error.clone(),
             }));
@@ -419,14 +434,14 @@ impl ClientBuilder {
     pub async fn connect(self) -> anyhow::Result<Client> {
         let stable: Stable = Arc::new(AtomicU64::new(0));
         let mut connections = Vec::with_capacity(self.connections);
-        let default_routing_key = OnceLock::new();
+        let first = OnceLock::new();
         for _ in 0..self.connections {
             let (framed, hello) =
                 connect_and_hello(&self.dial, &stable, self.request_timeout).await?;
-            default_routing_key.get_or_init(|| hello.default_routing_key);
+            first.get_or_init(|| hello);
             connections.push(Some(framed));
         }
-        Ok(self.spawn(stable, default_routing_key, connections))
+        Ok(self.spawn(stable, first, connections))
     }
 
     /// Gives the client at once and connects in the background: for an
@@ -440,6 +455,8 @@ impl ClientBuilder {
     /// - every call fails with [`NotConnected`], at once and with nothing
     ///   sent: a write returns to its caller, a subscription's pass fails
     ///   and its retries go on from there;
+    /// - [`Executor::hears_every_write`] says `false`, whatever the
+    ///   server's store;
     /// - the default routing key is not known, the server's `Hello` being
     ///   what brings it. [`Executor::default_routing_key`] says `None` and
     ///   [`Executor::resolve_default_routing_key`], which a write of a new
@@ -495,7 +512,7 @@ impl ClientBuilder {
     fn spawn(
         self,
         stable: Stable,
-        default_routing_key: OnceLock<Option<String>>,
+        hello: OnceLock<HelloOk>,
         connections: Vec<Option<Framed<ClientStream, LengthDelimitedCodec>>>,
     ) -> Client {
         let (status, _) = watch::channel(Status {
@@ -507,7 +524,7 @@ impl ClientBuilder {
         let link = Arc::new(Link {
             lanes: connections.len(),
             status,
-            default_routing_key,
+            hello,
         });
         let (watches, watch_rx) = mpsc::unbounded_channel();
         let mut watch_rx = Some(watch_rx);
@@ -519,10 +536,11 @@ impl ClientBuilder {
                 Actor {
                     dial: self.dial.clone(),
                     req_rx,
-                    // One connection carries the watches: a watch is a
-                    // level-triggered wakeup, registering it on every
-                    // connection would add nothing.
-                    watch_rx: if lane == 0 { watch_rx.take() } else { None },
+                    watch_rx: if lane == WATCH_LANE {
+                        watch_rx.take()
+                    } else {
+                        None
+                    },
                     watches: HashMap::new(),
                     link: Arc::clone(&link),
                     stable: Arc::clone(&stable),
@@ -603,13 +621,18 @@ impl Client {
     }
 
     async fn request(&self, request: Request) -> anyhow::Result<Response> {
+        let lane = self.inner.round_robin.fetch_add(1, Ordering::Relaxed) % self.inner.lanes.len();
+        self.request_on(lane, request).await
+    }
+
+    /// Sends `request` on the connection `lane` of the pool.
+    async fn request_on(&self, lane: usize, request: Request) -> anyhow::Result<Response> {
         // A client that never reached its server has nothing to wait for on
         // a connection: the call fails now.
         self.inner.link.check()?;
         // Ids only need uniqueness per connection (they are per-connection on
         // the wire); a global counter is a superset of that.
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let lane = self.inner.round_robin.fetch_add(1, Ordering::Relaxed) % self.inner.lanes.len();
         let (tx, rx) = oneshot::channel();
         if self.inner.lanes[lane]
             .send((id, request, tx))
@@ -653,7 +676,7 @@ fn protocol_err(what: &str) -> anyhow::Error {
 #[async_trait::async_trait]
 impl Executor for Client {
     fn default_routing_key(&self) -> Option<&str> {
-        self.inner.link.default_routing_key.get()?.as_deref()
+        self.inner.link.hello.get()?.default_routing_key.as_deref()
     }
 
     async fn resolve_default_routing_key(&self) -> anyhow::Result<Option<String>> {
@@ -685,6 +708,29 @@ impl Executor for Client {
             let _ = watches.send(WatchCommand::Remove { watch });
         });
         Some(rx)
+    }
+
+    fn hears_every_write(&self) -> bool {
+        // What the server's store says, its notifies telling of the same
+        // writes; a client that has not reached its server does not know.
+        self.inner
+            .link
+            .hello
+            .get()
+            .is_some_and(|hello| hello.hears_every_write)
+    }
+
+    async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+        // Asked on the connection that carries the watches: the server
+        // answers behind the notify of every write its signal told of, so
+        // the watchers those wake are woken by the time this returns. A
+        // connection that comes back registers its watches first, and the
+        // server names each one as it does.
+        match self.request_on(WATCH_LANE, Request::HeardTimestamp).await? {
+            Response::HeardTimestamp(Ok(heard)) => Ok(heard),
+            Response::HeardTimestamp(Err(msg)) => Err(anyhow::anyhow!(msg)),
+            _ => Err(protocol_err("heard_timestamp")),
+        }
     }
 
     async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {
@@ -1026,26 +1072,28 @@ impl Actor {
                 loop {
                     tokio::select! {
                         command = next_watch_command(&mut self.watch_rx) => {
-                            let frame = match command {
-                                WatchCommand::Add { watch, interest, tx } => {
-                                    let frame = watch_frame(watch, &interest);
-                                    self.watches.insert(watch, (interest, tx));
-                                    frame
-                                }
-                                WatchCommand::Remove { watch } => {
-                                    self.watches.remove(&watch);
-                                    ClientFrame::Unwatch { watch }
-                                }
-                            };
-                            let Ok(bytes) = encode_tagged(RecordKind::ClientFrame, &frame) else {
+                            let Some(bytes) = self.watch_command(command) else {
                                 continue;
                             };
-                            if out_tx.send(Bytes::from(bytes)).await.is_err() {
+                            if out_tx.send(bytes).await.is_err() {
                                 break;
                             }
                         }
                         item = self.req_rx.recv() => {
                             let Some((id, request, reply_tx)) = item else { break };
+                            // A watch asked for before this request is
+                            // registered before it: what the server answers
+                            // a `HeardTimestamp` with holds for that watch.
+                            while let Some(command) =
+                                self.watch_rx.as_mut().and_then(|rx| rx.try_recv().ok())
+                            {
+                                let Some(bytes) = self.watch_command(command) else {
+                                    continue;
+                                };
+                                if out_tx.send(bytes).await.is_err() {
+                                    break 'connected;
+                                }
+                            }
                             let frame = ClientFrame::Request { id, request };
                             let Ok(bytes) = encode_tagged(RecordKind::ClientFrame, &frame) else {
                                 continue; // dropping reply_tx fails the caller
@@ -1129,15 +1177,13 @@ impl Actor {
             }
             match connect_and_hello(&self.dial, &self.stable, self.request_timeout).await {
                 Ok((framed, hello)) => {
-                    // The routing key of the first `Hello` answered is kept
-                    // and the one of every other ignored: it is fixed at
-                    // server construction, and the cached one must stay
+                    // What the first `Hello` answered brought is kept and
+                    // what every other brings ignored: it is fixed at server
+                    // construction, and the cached routing key must stay
                     // stable for the lifetime of this Client (it is borrowed
                     // as &str). Set before the status says so: what waits for
                     // the connection finds the key.
-                    self.link
-                        .default_routing_key
-                        .get_or_init(|| hello.default_routing_key);
+                    self.link.hello.get_or_init(|| hello);
                     self.link.status.send_modify(|status| {
                         status.up += 1;
                         if status.up == self.link.lanes {
@@ -1159,7 +1205,7 @@ impl Actor {
                     // A credential the server never accepted will never do:
                     // the client stops here. One it accepted before is tried
                     // again like any failure, the resolver may accept again.
-                    let never_accepted = self.link.default_routing_key.get().is_none();
+                    let never_accepted = self.link.hello.get().is_none();
                     if rejection == Some(&Rejection::Unauthorized) && never_accepted {
                         self.link.status.send_modify(|status| status.refused = true);
                         return None;
@@ -1170,6 +1216,28 @@ impl Actor {
                 }
             }
         }
+    }
+
+    /// Takes a watch in or out, and the frame that tells the server.
+    fn watch_command(&mut self, command: WatchCommand) -> Option<Bytes> {
+        let frame = match command {
+            WatchCommand::Add {
+                watch,
+                interest,
+                tx,
+            } => {
+                let frame = watch_frame(watch, &interest);
+                self.watches.insert(watch, (interest, tx));
+                frame
+            }
+            WatchCommand::Remove { watch } => {
+                self.watches.remove(&watch);
+                ClientFrame::Unwatch { watch }
+            }
+        };
+        encode_tagged(RecordKind::ClientFrame, &frame)
+            .ok()
+            .map(Bytes::from)
     }
 
     fn update_stable(&self, stable_timestamp: Option<u64>) {
@@ -1298,6 +1366,7 @@ mod tests {
                             id,
                             response: Response::Hello(Ok(HelloOk {
                                 default_routing_key: None,
+                                hears_every_write: false,
                             })),
                             stable_timestamp: None,
                         };
