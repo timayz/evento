@@ -514,6 +514,9 @@ sub.shutdown().await?;
   acknowledge is refused, and at rest it stops within one `poll_interval`. Handlers are
   idempotent anyway (at-least-once); `.reread_cursor()` reads the cursor before every chunk
   instead, one more store round trip each, for handlers costly to run twice.
+- Over an embedded store, a cluster node, a SQL executor or a remote client of one, writes wake the
+  worker and the poll (5 s) is only a net; `.no_fallback_poll()` drops it for hosts with hundreds of
+  subscriptions. The price: a replaced worker at rest stops only at the next write it follows.
 - `.supervised()` replaces a hand-written supervisor: after a pass that failed past `.retry(n)`
   (or a handler panic) the worker does not stop with `Failed`; it waits (1 s doubling to 5 min,
   `.restart_backoff(min, max)`) and goes on from its cursor at the failing event. `sub.state()` →

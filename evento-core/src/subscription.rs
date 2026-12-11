@@ -203,6 +203,12 @@ pub(crate) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// a net under the signal, not what finds the events.
 pub(crate) const HEARD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The bounds a told poll interval is kept in: a timer takes no zero
+/// period, and adds the period to an instant at each tick, which
+/// [`Duration::MAX`] overflows.
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 /// The delay before the first restart of a supervised worker, and the most it
 /// grows to (see [`SubscriptionBuilder::supervised`]).
 pub(crate) const DEFAULT_RESTART_BACKOFF: (Duration, Duration) =
@@ -452,6 +458,9 @@ pub struct SubscriptionBuilder<E: Executor> {
     /// `None` until told: the default for the store then (see
     /// [`poll_interval`](Self::poll_interval)).
     poll_interval: Option<Duration>,
+    /// Whether the worker polls a store whose signal tells of every write
+    /// (see [`no_fallback_poll`](Self::no_fallback_poll)).
+    fallback_poll: bool,
     /// The least time between the end of a pass and the start of the next
     /// (see [`coalesce`](Self::coalesce)).
     coalesce: Duration,
@@ -823,6 +832,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
             context: Default::default(),
             delay: None,
             poll_interval: None,
+            fallback_poll: true,
             coalesce: Duration::ZERO,
             retry: Some(30),
             restart: None,
@@ -1345,8 +1355,49 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// does (issue #610). A worker that lost its subscription to another
     /// notices at its next acknowledge or at the next pass this interval
     /// starts, so within it at the latest.
+    ///
+    /// Kept within what a timer holds: zero is 1ms, and
+    /// [`Duration::MAX`] some thirty years. To poll such a store never, say
+    /// [`no_fallback_poll`](Self::no_fallback_poll).
     pub fn poll_interval(mut self, v: Duration) -> Self {
-        self.poll_interval = Some(v);
+        self.poll_interval = Some(v.clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL));
+
+        self
+    }
+
+    /// Drops the poll over a store whose signal tells of every event
+    /// ([`Executor::hears_every_write`](crate::Executor::hears_every_write)):
+    /// after the pass of its start the worker reads the store only when a
+    /// write it follows wakes it, and at rest it asks the store nothing.
+    ///
+    /// Over any other store the poll is what finds the events and stays as
+    /// it is; so it does for a remote client until it has reached its
+    /// server and knows. The waits of the worker's own stay too: after a
+    /// pass the stability watermark held back, and after one that failed
+    /// and that neither [`supervised`](Self::supervised) nor a stop
+    /// follows, which is tried again one
+    /// [`poll_interval`](Self::poll_interval) later.
+    ///
+    /// What is dropped is small — one read of the store per subscription
+    /// every 5s: for 200 subscriptions at rest, 1% of a core over Turso and
+    /// a tenth of that over Fjall (issue #630) — and it was a net:
+    ///
+    /// - an event whose signal was missed waits for the next write this
+    ///   subscription follows, where the poll found it within one interval.
+    ///   No executor of this workspace is known to miss one;
+    /// - a worker that lost its subscription to another does not stop while
+    ///   it is at rest. The next write it follows wakes it, it handles up
+    ///   to [`ack_every`](Self::ack_every) events, its acknowledge is
+    ///   refused and it stops then (with
+    ///   [`reread_cursor`](Self::reread_cursor), before it handles any).
+    ///   Until then it holds its task and its watch on the store, and
+    ///   [`Subscription::stopped`] does not resolve.
+    ///
+    /// For the host with hundreds of subscriptions over an embedded store;
+    /// a longer [`poll_interval`](Self::poll_interval) keeps the net at a
+    /// fraction of the cost.
+    pub fn no_fallback_poll(mut self) -> Self {
+        self.fallback_poll = false;
 
         self
     }
@@ -2739,6 +2790,10 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                 }
             });
             let mut interval = interval_at(start, poll_interval);
+            // Told not to poll a store that hears every write, the worker
+            // waits on the interval for the pass of its start only, and for
+            // the next try after a failed pass that nothing else follows.
+            let mut tick_owed = true;
             let mut gated: Option<Duration> = None;
             // When the last pass ended, for `coalesce`.
             let mut last_pass: Option<Instant> = None;
@@ -2786,9 +2841,19 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                         _ = shutdown_rx.changed() => break StopReason::Shutdown,
                     }
                 } else {
+                    let quiet = !self.fallback_poll
+                        && !tick_owed
+                        && write_watch.is_some()
+                        && executor.hears_every_write();
+                    let tick = async {
+                        if quiet {
+                            std::future::pending::<()>().await;
+                        }
+                        interval.tick().await;
+                    };
                     match write_watch.as_mut() {
                         Some(rx) => tokio::select! {
-                            _ = interval.tick() => polled = true,
+                            _ = tick => polled = true,
                             res = rx.changed() => {
                                 if res.is_ok() {
                                     rx.borrow_and_update();
@@ -2797,7 +2862,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                             _ = shutdown_rx.changed() => break StopReason::Shutdown,
                         },
                         None => tokio::select! {
-                            _ = interval.tick() => polled = true,
+                            _ = tick => polled = true,
                             _ = shutdown_rx.changed() => break StopReason::Shutdown,
                         },
                     }
@@ -2983,6 +3048,7 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                         if gated.is_none() && seen.is_some() {
                             rest_tx.send_replace(seen);
                         }
+                        tick_owed = false;
                         // The pass went through: whatever held the worker
                         // up is past.
                         if !state_tx.borrow().is_running() {
@@ -3024,7 +3090,15 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                         trouble.resumed();
                         gated = None;
                     }
-                    Err(_) => {}
+                    // Left to the next pass, and to the interval to start
+                    // it when the worker does not poll: one period from
+                    // now, the ticks it sat out being long past.
+                    Err(_) => {
+                        if !self.fallback_poll && !tick_owed {
+                            interval.reset();
+                        }
+                        tick_owed = true;
+                    }
                 }
             };
 
@@ -5321,6 +5395,89 @@ mod tests {
             subscription.stop_reason(),
             Some(StopReason::LostOwnership)
         ));
+    }
+
+    /// Issue #630: told not to, a worker polls a store whose signal tells
+    /// of every write never, and any other store as it did.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_hears_every_write_is_not_polled_when_told_not_to() {
+        let _unlogged = unlogged().await;
+        const QUIET: Duration = Duration::from_secs(3600);
+        for (store, polls) in [(Ledger::of(0).heard(), 0), (Ledger::of(0), 3600)] {
+            let subscription = Flaky::default()
+                .builder("sagas")
+                .no_fallback_poll()
+                .start(&store)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(store.reads(), 1, "the pass of the start");
+
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(store.reads(), 1 + polls);
+
+            store.wrote("test/Thing", "Happened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(store.reads(), 2 + polls, "a write starts a pass at once");
+
+            // The price: at rest, a replaced worker is not told.
+            store.taken_over();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(subscription.stop_reason().is_none(), polls == 0);
+        }
+    }
+
+    /// Issue #630: a pass that failed and that nothing else follows is
+    /// tried again one interval later, by a worker that does not poll too.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pass_is_tried_again_by_a_worker_that_does_not_poll() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(0).heard();
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .no_retry()
+            .continue_on_error()
+            .no_fallback_poll()
+            .start(&store)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(store.reads(), 1, "the pass of the start");
+
+        store.away(true);
+        store.wrote("test/Thing", "Happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(store.reads(), 2, "the pass of the write, which failed");
+        // One try an interval, not one for each tick sat out.
+        tokio::time::sleep(super::HEARD_POLL_INTERVAL * 3).await;
+        assert_eq!(store.reads(), 5);
+
+        store.away(false);
+        tokio::time::sleep(super::HEARD_POLL_INTERVAL).await;
+        let back = store.reads();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(store.reads(), back, "at rest again");
+        assert!(subscription.stop_reason().is_none());
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #630: no interval a caller can name panics the worker's timer.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_interval_out_of_a_timer_s_range_is_kept_within_it() {
+        let _unlogged = unlogged().await;
+        for interval in [Duration::ZERO, Duration::MAX] {
+            let store = Ledger::of(0);
+            let subscription = Flaky::default()
+                .builder("sagas")
+                .poll_interval(interval)
+                .start(&store)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(store.reads() >= 1);
+            assert!(subscription.stop_reason().is_none(), "{interval:?}");
+            subscription.shutdown().await.unwrap();
+        }
     }
 
     /// Issue #531: with a `coalesce` window the writes of a burst are

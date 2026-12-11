@@ -25,9 +25,6 @@ use common::addrs::free_addr;
 
 const AGG: &str = "test/Order";
 
-/// A poll that never comes within a test: what is handled was woken for.
-const NEVER: Duration = Duration::from_secs(3600);
-
 fn event(id: &str) -> Event {
     Event {
         id: ulid::Ulid::generate(),
@@ -120,7 +117,8 @@ where
         subscriptions.push(
             SubscriptionBuilder::new("orders")
                 .handler(Recorder(seen.clone()))
-                .poll_interval(NEVER)
+                // No poll comes: what is handled was woken for.
+                .no_fallback_poll()
                 .start(&executor.local_reads())
                 .await
                 .unwrap(),

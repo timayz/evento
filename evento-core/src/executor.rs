@@ -466,9 +466,12 @@ pub trait Executor: Send + Sync + 'static {
     /// A subscription over such a store is woken for each event it follows,
     /// so the poll it falls back on has nothing left to find, and it polls
     /// far less often unless told how often
-    /// ([`SubscriptionBuilder::poll_interval`](crate::subscription::SubscriptionBuilder::poll_interval)).
+    /// ([`SubscriptionBuilder::poll_interval`](crate::subscription::SubscriptionBuilder::poll_interval)),
+    /// or not at all when told so
+    /// ([`SubscriptionBuilder::no_fallback_poll`](crate::subscription::SubscriptionBuilder::no_fallback_poll)).
     /// An executor that says `true` and misses a write delays that event by
-    /// that longer interval; a wrapper says what the executor its
+    /// that longer interval, or until the next write the subscription
+    /// follows; a wrapper says what the executor its
     /// subscriptions read from says, and forwards
     /// [`heard_timestamp`](Self::heard_timestamp) with it.
     fn hears_every_write(&self) -> bool {
