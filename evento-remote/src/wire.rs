@@ -29,7 +29,9 @@ pub const MAGIC: [u8; 2] = *b"Er";
 /// v6: write interests — the client registers what it watches with `Watch`
 /// and `Unwatch`, and `Notify` names the watches it wakes instead of being
 /// pushed for every write.
-pub const FORMAT_VERSION: u8 = 6;
+/// v7: the `Hello` reply says whether the served store hears every write;
+/// added the `HeardTimestamp` request.
+pub const FORMAT_VERSION: u8 = 7;
 
 /// Length of the fixed header: `MAGIC (2) + version (1) + kind (1)`.
 const HEADER_LEN: usize = 4;
@@ -237,6 +239,12 @@ pub enum Request {
         projection: String,
         id: String,
     },
+    /// The stamp the served store's write signal is done with (see
+    /// `Executor::heard_timestamp`). Its reply follows, on the connection,
+    /// the [`ServerFrame::Notify`] of every watch registered before it that
+    /// a write signalled by then wakes: a client that took the reply in has
+    /// taken those in. Asked on the connection that carries the watches.
+    HeardTimestamp,
 }
 
 /// Reply payloads. `anyhow` errors travel as their `Display` string and are
@@ -259,6 +267,7 @@ pub enum Response {
     /// upsert_subscriber, save_snapshot, delete_snapshot.
     Unit(Result<(), String>),
     Snapshot(Result<Option<(Vec<u8>, Value)>, String>),
+    HeardTimestamp(Result<Option<u64>, String>),
 }
 
 /// A credential presented at `Hello`. Its `Debug` is redacted: frames are
@@ -277,6 +286,10 @@ impl std::fmt::Debug for Token {
 pub struct HelloOk {
     /// The served executor's default routing key, fixed for the connection.
     pub default_routing_key: Option<String>,
+    /// Whether the served executor's write signal tells of every event that
+    /// reaches its store (see `Executor::hears_every_write`): the notifies
+    /// of the connection then do too.
+    pub hears_every_write: bool,
 }
 
 /// Why a server refused a connection at `Hello`.
@@ -599,6 +612,7 @@ mod tests {
         for response in [
             Response::Hello(Ok(HelloOk {
                 default_routing_key: Some("eu".to_owned()),
+                hears_every_write: true,
             })),
             Response::Hello(Err(Rejection::Unavailable("down".to_owned()))),
         ] {

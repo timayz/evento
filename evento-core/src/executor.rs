@@ -488,6 +488,11 @@ pub trait Executor: Send + Sync + 'static {
     /// each poll) answers with the stamp its last poll read up to, which
     /// trails the watermark.
     ///
+    /// By the time it answers, the watchers of the writes the bound covers
+    /// are woken: an executor that is told of the writes over a network (a
+    /// remote client) asks its server, which answers behind what tells of
+    /// them.
+    ///
     /// [`Subscription::handled_through`](crate::subscription::Subscription::handled_through)
     /// answers by it for a worker at rest, at no read of the store.
     async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
@@ -2063,6 +2068,15 @@ impl<E: Executor, L: Executor> Executor for Sidecar<E, L> {
         interest: &crate::WriteInterest,
     ) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.events.write_watch_for(interest)
+    }
+
+    fn hears_every_write(&self) -> bool {
+        // The signal is the one of `events`, where the subscriptions read.
+        self.events.hears_every_write()
+    }
+
+    async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+        self.events.heard_timestamp().await
     }
 
     async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {

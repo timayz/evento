@@ -33,7 +33,10 @@
 //! A client-side subscription registers what it follows with the server and
 //! is pushed a notification for the writes that hold an event it would read,
 //! so it wakes with the same low latency as over a local `write_watch_for`,
-//! and a write wakes no subscription that does not follow it. The server's `stable_timestamp` watermark
+//! and a write wakes no subscription that does not follow it. Over a served
+//! store that hears every write (`Executor::hears_every_write`) the client
+//! does too, and its subscriptions fall back on a poll every 5 s instead of
+//! every second. The server's `stable_timestamp` watermark
 //! piggybacks on every frame, so fronting a replicated backend (Accord) keeps
 //! subscription safety intact.
 //!

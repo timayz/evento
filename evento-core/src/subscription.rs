@@ -1267,8 +1267,9 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// Left alone it is 1s, and 5s over a store whose signal tells of
     /// every event
     /// ([`Executor::hears_every_write`](crate::Executor::hears_every_write):
-    /// an embedded store, a cluster node over one, and a SQL database,
-    /// whose executor polls it once for all): there a poll finds
+    /// an embedded store, a cluster node over one, a SQL database,
+    /// whose executor polls it once for all, and a remote client of any of
+    /// them): there a poll finds
     /// nothing a wake-up did not bring, and each one is a read of the store
     /// — with dozens of subscriptions at rest, most of what an idle process
     /// does (issue #610). A worker that lost its subscription to another
@@ -2699,6 +2700,17 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                             if let Some(rest) = rest {
                                 let _ = worker_at_rest.set(rest);
                             }
+                            // A store reached only now may not have known
+                            // before that it hears every write.
+                            if self.poll_interval.is_none()
+                                && interval.period() != HEARD_POLL_INTERVAL
+                                && executor.hears_every_write()
+                            {
+                                interval = interval_at(
+                                    Instant::now() + HEARD_POLL_INTERVAL,
+                                    HEARD_POLL_INTERVAL,
+                                );
+                            }
                             claimed = Some(read_aggregators);
                         }
                         Err(err) => unclaimed = Some(err),
@@ -3475,7 +3487,8 @@ impl Subscription {
     ///   nothing at or before `micros`;
     /// - over a store whose signal tells of every write
     ///   ([`Executor::hears_every_write`](crate::Executor::hears_every_write):
-    ///   an embedded store, a cluster node, a SQL database), while the
+    ///   an embedded store, a cluster node, a SQL database, a remote client
+    ///   of one of them), while the
     ///   worker rests on a pass that found nothing left and no write it
     ///   follows was signalled since: once the signal is done with the
     ///   stamps up to `micros`
@@ -3486,7 +3499,7 @@ impl Subscription {
     ///   names an event not written yet is passed as soon as the store is
     ///   quiet.
     ///
-    /// Over another store (a remote one) a subscription
+    /// Over another store a subscription
     /// whose events stopped coming passes `micros` at its next poll. It
     /// waits for as long as it takes — on a handler that does not return,
     /// for good: bound it with a timeout.
@@ -5535,6 +5548,40 @@ mod tests {
         assert_eq!(handler.runs_of("thing-0"), 1);
         assert_eq!(handler.runs_of("thing-1"), 1);
         assert_eq!(subscription.lag().await.unwrap(), Lag::default());
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #628: a store that was never reached does not know yet that it
+    /// hears every write (a remote client learns it from its server). The
+    /// worker started meanwhile polls it far less often once it answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_started_before_its_store_answers_learns_that_it_hears() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(0);
+        store.unreached(true);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .no_retry()
+            .supervised()
+            .start(&store)
+            .await
+            .unwrap();
+        settle().await;
+        assert!(!subscription.state().is_running());
+
+        store.0.heard.store(true, Ordering::SeqCst);
+        store.unreached(false);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(subscription.state().is_running());
+        let reads = store.reads();
+
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(store.reads() - reads, 4, "a poll every 5 s");
+
+        store.wrote("test/Thing", "Happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(store.reads() - reads, 5, "a write starts a pass at once");
 
         subscription.shutdown().await.unwrap();
     }
