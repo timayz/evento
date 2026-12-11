@@ -1,6 +1,6 @@
 [package]
 name = "bank-axum-fjall"
-version = "2.0.0-alpha.43"
+version = "2.0.0-alpha.44"
 edition.workspace = true
 publish = false
 
