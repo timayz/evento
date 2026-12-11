@@ -86,6 +86,18 @@ pub struct Replica {
     blocked: HashMap<TxnId, TxnId>,
     /// `blocked`, inverted: the commands waiting on each dependency.
     waiters: HashMap<TxnId, HashSet<TxnId>>,
+    /// For each pending command that was ever parked, how many of its
+    /// leading dependencies were found satisfied: where the next check of it
+    /// resumes ([`first_unsatisfied`](Replica::first_unsatisfied)). A
+    /// satisfied dependency stays so — applied, committed to execute after
+    /// it, or below the watermark — and a pending command's dependencies are
+    /// final, so nothing before the mark is checked twice. Without it a
+    /// replica that fell behind walks every waiter's dependencies again from
+    /// the first at each apply, O(waiting × deps) a transaction, and applies
+    /// slower than its peers commit (#632). Dropped when the command leaves
+    /// the queue; all of it when a command is forgotten, which alone makes a
+    /// satisfied dependency unsatisfied again.
+    checked: HashMap<TxnId, usize>,
     /// Redundancy watermark: every transaction with `t0` below this has been
     /// applied on every replica, so it is dropped from `commands`/`by_key` and a
     /// dependency below it counts as already satisfied (its effect is in the data
@@ -184,6 +196,7 @@ impl Default for Replica {
             runnable: BTreeSet::new(),
             blocked: HashMap::new(),
             waiters: HashMap::new(),
+            checked: HashMap::new(),
             redundant_before: Timestamp::MIN,
             vote_fence: Timestamp::MIN,
             durable_fence: Timestamp::MIN,
@@ -564,6 +577,7 @@ impl Replica {
     fn leave_queue(&mut self, at: Timestamp, txn: TxnId) {
         self.pending.remove(&(at, txn));
         self.runnable.remove(&(at, txn));
+        self.checked.remove(&txn);
         if let Some(dep) = self.blocked.remove(&txn) {
             if let Some(waiting) = self.waiters.get_mut(&dep) {
                 waiting.remove(&txn);
@@ -1571,15 +1585,20 @@ impl Replica {
         }
     }
 
-    /// The first dependency still holding back the pending `txn`, if any —
-    /// [`is_ready`](Self::is_ready) is its absence.
-    fn first_unsatisfied(&self, txn: TxnId) -> Option<TxnId> {
+    /// The first dependency still holding back the pending `txn`, if any,
+    /// and its place among `txn`'s dependencies —
+    /// [`is_ready`](Self::is_ready) is its absence. Resumes where the last
+    /// check of `txn` stopped (see `checked`).
+    fn first_unsatisfied(&self, txn: TxnId) -> Option<(usize, TxnId)> {
         let cmd = &self.commands[&txn];
         let here = (cmd.execute_at, cmd.txn);
+        let from = self.checked.get(&txn).copied().unwrap_or(0);
         cmd.deps
             .iter()
             .copied()
-            .find(|&dep| !self.dep_satisfied(here, dep))
+            .enumerate()
+            .skip(from)
+            .find(|&(_, dep)| !self.dep_satisfied(here, dep))
     }
 
     /// The lowest-order runnable command that `eligible` accepts and whose
@@ -1598,10 +1617,11 @@ impl Replica {
                     found = Some(txn);
                     break;
                 }
-                Some(dep) => parked.push((at, txn, dep)),
+                Some((place, dep)) => parked.push((at, txn, place, dep)),
             }
         }
-        for (at, txn, dep) in parked {
+        for (at, txn, place, dep) in parked {
+            self.checked.insert(txn, place);
             self.block(at, txn, dep);
         }
         found
@@ -1955,6 +1975,7 @@ impl Replica {
         for txn in &drop {
             self.forget(*txn);
         }
+        self.checked.clear();
         self.unknown_promises.retain(|txn, _| txn.0 >= before);
         self.routes.retain(|txn, _| txn.0 >= before);
         // What waited on a dropped transaction is re-checked: once the floor
@@ -1990,6 +2011,9 @@ impl Replica {
         for txn in &drop {
             self.forget(*txn);
             self.routes.remove(txn);
+        }
+        if !drop.is_empty() {
+            self.checked.clear();
         }
         for txn in &drop {
             self.wake(*txn);
@@ -2580,6 +2604,97 @@ mod tests {
         );
         assert!(replica.missing_deps(txn(15).0).is_empty());
         assert_eq!(replica.next_read().expect("B is ready").txn, b);
+    }
+
+    /// A replica that fell behind holds a long run of decided writes to one
+    /// stream, each depending on every one before it, and applies them one
+    /// at a time: each apply wakes all that wait behind it. Each of those
+    /// goes on from the dependency it was parked on; walking its
+    /// dependencies again from the first, the replica applied slower than
+    /// its peers committed, and never caught up (#632).
+    #[test]
+    fn a_backlog_on_one_stream_drains_without_walking_its_dependencies_again() {
+        const BACKLOG: u64 = 2_000;
+        let mut replica = Replica::new();
+        let key = Key("k".into());
+        for n in 1..=BACKLOG {
+            let t = txn(n);
+            replica.commit(
+                t,
+                0,
+                t.0,
+                (1..n).map(txn).collect(),
+                vec![event("k", n as u16)],
+                vec![key.clone()],
+                NodeId(0),
+            );
+            replica.record_decision(t, true);
+        }
+
+        let started = std::time::Instant::now();
+        for n in 1..=BACKLOG {
+            let ready = replica.next_apply().expect("the oldest is ready");
+            assert_eq!(ready.txn, txn(n), "applied in order");
+            assert!(replica.next_apply().is_none(), "the next waits for it");
+            replica.mark_applied(ready.txn, false);
+        }
+        assert!(!replica.has_unapplied());
+        // About two million checks of a dependency, against more than a
+        // billion from the first each time: seconds apart on any machine.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "draining {BACKLOG} decided writes took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A command parked past a dependency that was satisfied only by its
+    /// order — committed to execute after it — waits on it again once the
+    /// replica forgets that dependency: the place it would go on from is
+    /// dropped with what a layout change took from this replica (#500).
+    #[test]
+    fn a_parked_command_checks_a_forgotten_dependency_again() {
+        let mut replica = Replica::new();
+        let (kept, lost) = (Key("k".into()), Key("l".into()));
+        let (after, before, waiting) = (txn(10), txn(15), txn(20));
+        replica.commit(
+            after,
+            0,
+            txn(30).0,
+            vec![],
+            vec![event("l", 1)],
+            vec![lost],
+            NodeId(0),
+        );
+        replica.commit(
+            before,
+            0,
+            before.0,
+            vec![],
+            vec![event("k", 1)],
+            vec![kept.clone()],
+            NodeId(0),
+        );
+        replica.commit(
+            waiting,
+            0,
+            waiting.0,
+            vec![after, before],
+            vec![event("k", 2)],
+            vec![kept.clone()],
+            NodeId(0),
+        );
+        replica.record_decision(waiting, true);
+        assert!(replica.next_apply().is_none());
+        assert_eq!(replica.blocker(waiting), Some(before));
+
+        assert_eq!(replica.forget_unowned(|key| *key == kept), vec![after]);
+        replica.record_decision(before, true);
+        assert_eq!(replica.next_apply().expect("ready").txn, before);
+        replica.mark_applied(before, false);
+
+        assert!(replica.next_apply().is_none());
+        assert_eq!(replica.blocker(waiting), Some(after));
     }
 
     /// A replica that first learns a transaction via Accept (it missed
