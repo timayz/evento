@@ -455,10 +455,13 @@ pub trait Executor: Send + Sync + 'static {
     }
 
     /// Whether [`write_watch_for`](Self::write_watch_for) tells of **every**
-    /// event that reaches the store, whoever wrote it: the store is this
-    /// process's alone, and each write to it goes through this executor or
-    /// a clone of it. `false` (the default) wherever another process may
-    /// write (a SQL database), and for an executor that gives no signal.
+    /// event that reaches the store, whoever wrote it. Either the store is
+    /// this process's alone, and each write to it goes through this executor
+    /// or a clone of it; or the executor looks for what the other processes
+    /// wrote and tells of it too (a SQL database, polled once for all its
+    /// watchers). `false` (the default) for an executor that gives no
+    /// signal, or one that only tells of its own writes to a store others
+    /// write to.
     ///
     /// A subscription over such a store is woken for each event it follows,
     /// so the poll it falls back on has nothing left to find, and it polls
@@ -466,9 +469,29 @@ pub trait Executor: Send + Sync + 'static {
     /// ([`SubscriptionBuilder::poll_interval`](crate::subscription::SubscriptionBuilder::poll_interval)).
     /// An executor that says `true` and misses a write delays that event by
     /// that longer interval; a wrapper says what the executor its
-    /// subscriptions read from says.
+    /// subscriptions read from says, and forwards
+    /// [`heard_timestamp`](Self::heard_timestamp) with it.
     fn hears_every_write(&self) -> bool {
         false
+    }
+
+    /// An exclusive upper bound, in microseconds since the Unix epoch, on
+    /// the event timestamps the write signal is done with: every event
+    /// stamped below it, now or later in the store, was told to the watchers
+    /// that follow it. `None` for no bound. Only asked of an executor that
+    /// [`hears_every_write`](Self::hears_every_write).
+    ///
+    /// The default is [`stable_timestamp`](Self::stable_timestamp): where
+    /// each write fires the signal as it commits, no event will come below
+    /// the stability watermark that was not told. An executor that tells of
+    /// the writes of other processes after the fact (a SQL database, at
+    /// each poll) answers with the stamp its last poll read up to, which
+    /// trails the watermark.
+    ///
+    /// [`Subscription::handled_through`](crate::subscription::Subscription::handled_through)
+    /// answers by it for a worker at rest, at no read of the store.
+    async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+        self.stable_timestamp().await
     }
 
     /// An exclusive upper bound, in microseconds since the Unix epoch, on the
@@ -847,6 +870,10 @@ impl Executor for Evento {
 
     async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {
         self.inner.stable_timestamp().await
+    }
+
+    async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+        self.inner.heard_timestamp().await
     }
 
     async fn read(

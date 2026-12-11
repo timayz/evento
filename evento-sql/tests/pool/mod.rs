@@ -4,7 +4,7 @@
 //! Each suite compiles this module on its own and uses part of it.
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use evento::{
     cursor::{Args, Order, ReadResult, Value},
@@ -12,7 +12,7 @@ use evento::{
     sql_migrator::{
         InitMigration, M0002, M0003, M0004, M0005, M0006, M0007, M0008, M0009, M0010, M0011, M0012,
     },
-    Event, EventFilter, Executor, RoutingKey, TenantFilter,
+    Event, EventFilter, Executor, RoutingKey, TenantFilter, WriteInterest,
 };
 use evento_test::assert_read_result;
 use sea_query::{MysqlQueryBuilder, PostgresQueryBuilder, Query, SqliteQueryBuilder};
@@ -785,5 +785,107 @@ where
         .await?,
         0
     );
+    Ok(())
+}
+
+/// Waits until the write signal of `store` is done with the stamps `through`
+/// says: a few of its polls at most.
+async fn heard<E: Executor>(store: &E, through: impl Fn(u64) -> bool) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let heard = store
+                .heard_timestamp()
+                .await?
+                .expect("a SQL store has a bound");
+            if through(heard) {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?
+}
+
+/// What an executor did not write itself, its poll finds: the watchers that
+/// follow the event are woken and no other, at one read of the store for all
+/// of them, and the poll stops with its last watcher (#627).
+pub async fn the_writes_of_another_executor_wake_their_watchers<DB>(
+    pool: Pool<DB>,
+) -> anyhow::Result<()>
+where
+    DB: Database,
+    for<'c> &'c mut DB::Connection: sqlx::Executor<'c, Database = DB>,
+    sea_query_sqlx::SqlxValues: sqlx::IntoArguments<DB>,
+    Sql<DB>: Executor,
+{
+    let store = Sql::<DB>::from(pool.clone())
+        .stable_margin(Duration::from_millis(50))
+        .poll_interval(Duration::from_millis(20));
+    assert!(store.hears_every_write());
+    // Nothing watches: nothing polls.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(store.heard_timestamp().await?, Some(0));
+
+    let interest = |aggregate_type: &str| WriteInterest {
+        filters: Some([EventFilter::by_type_raw(aggregate_type)].into()),
+        routing_key: Some(RoutingKey::All),
+        tenant: TenantFilter::All,
+    };
+    let mut pages = store
+        .write_watch_for(&interest("demo/Page"))
+        .expect("a signal");
+    let mut comments = store
+        .write_watch_for(&interest("demo/Comment"))
+        .expect("a signal");
+    // The first poll has no stamp to read from and wakes every watcher.
+    heard(&store, |heard| heard > 0).await?;
+    assert!(pages.has_changed()? && comments.has_changed()?);
+    pages.borrow_and_update();
+    comments.borrow_and_update();
+
+    // Another executor over the same database stands for another process:
+    // its writes do not fire the signal of `store`.
+    let other = Sql::<DB>::from(pool.clone());
+    other
+        .write(vec![Event {
+            id: ulid::Ulid::generate(),
+            aggregate_type: "demo/Page".into(),
+            aggregate_id: "p1".into(),
+            name: "Created".into(),
+            version: 1,
+            ..Default::default()
+        }])
+        .await?;
+    tokio::time::timeout(Duration::from_secs(10), pages.changed()).await??;
+    pages.borrow_and_update();
+
+    let written = store
+        .read(
+            None,
+            Some(RoutingKey::All),
+            TenantFilter::All,
+            Args::forward(1, None),
+            None,
+        )
+        .await?;
+    let stamp = written.edges[0].node.timestamp_micros();
+    heard(&store, |heard| heard > stamp).await?;
+    // The poll that read the event is the one that woke its watchers.
+    assert!(!comments.has_changed()?);
+
+    // And an event is told once.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!pages.has_changed()?);
+    assert!(!comments.has_changed()?);
+
+    // The poll stops with its last watcher, and starts again with the next.
+    drop(pages);
+    drop(comments);
+    heard(&store, |heard| heard == 0).await?;
+    let _pages = store
+        .write_watch_for(&interest("demo/Page"))
+        .expect("a signal");
+    heard(&store, |heard| heard > stamp).await?;
+
     Ok(())
 }

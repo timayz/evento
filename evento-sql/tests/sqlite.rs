@@ -584,6 +584,12 @@ async fn sqlite_m0009_round_trip() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn sqlite_the_writes_of_another_executor_wake_their_watchers() -> anyhow::Result<()> {
+    let pool = create_sqlite_pool("the_writes_of_another_executor_wake_their_watchers").await?;
+    pool::the_writes_of_another_executor_wake_their_watchers(pool).await
+}
+
+#[tokio::test]
 async fn sqlite_several_filters_page_like_every_event() -> anyhow::Result<()> {
     let pool = create_sqlite_pool("several_filters_page_like_every_event").await?;
     pool::several_filters_page_like_every_event(pool).await

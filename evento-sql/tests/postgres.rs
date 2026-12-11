@@ -388,6 +388,12 @@ async fn postgres_m0009_round_trip() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn postgres_the_writes_of_another_executor_wake_their_watchers() -> anyhow::Result<()> {
+    let pool = create_postgres_pool("the_writes_of_another_executor_wake_their_watchers").await?;
+    pool::the_writes_of_another_executor_wake_their_watchers(pool).await
+}
+
+#[tokio::test]
 async fn postgres_several_filters_page_like_every_event() -> anyhow::Result<()> {
     let pool = create_postgres_pool("several_filters_page_like_every_event").await?;
     pool::several_filters_page_like_every_event(pool).await
@@ -464,4 +470,25 @@ async fn postgres_delete_stream() -> anyhow::Result<()> {
     let executor = create_postgres_executor("delete_stream").await?;
 
     evento_test::delete_stream(&executor).await
+}
+
+/// Not a test: what subscriptions at rest cost a Postgres database (#627).
+/// `SIZING_SUBSCRIPTIONS=50 cargo test -p evento-sql --test postgres sizing -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, not a test"]
+async fn sizing_idle_polls() -> anyhow::Result<()> {
+    let pool = create_postgres_pool("sizing_idle_polls").await?;
+    // Every statement of the store is a transaction of its own. The
+    // counters of a session reach the view when it goes idle, a second
+    // behind at most; this statement is one of them.
+    let statements = || async {
+        let (ran,): (i64,) = sqlx::query_as(
+            "SELECT (xact_commit + xact_rollback)::BIGINT FROM pg_stat_database \
+             WHERE datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await?;
+        Ok(ran as u64)
+    };
+    evento_test::sizing_idle_polls(&Sql::<sqlx::Postgres>::from(pool.clone()), statements).await
 }

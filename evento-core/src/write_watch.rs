@@ -118,6 +118,18 @@ impl WriteSignal {
         rx
     }
 
+    /// Whether a receiver is left to notify: what a task that feeds the
+    /// signal from outside the writes (a poll of the store) stops on.
+    pub fn is_watched(&self) -> bool {
+        self.all.receiver_count() > 0
+            || self
+                .interests
+                .lock()
+                .expect("write interests poisoned")
+                .iter()
+                .any(|(_, tx)| !tx.is_closed())
+    }
+
     /// The watchers a write of `events` wakes; fire it once the events are
     /// committed.
     pub fn prepare(&self, events: &[Event]) -> WriteWake {
@@ -265,6 +277,22 @@ mod tests {
         drop(signal.prepare(&[event("bank/Account", "Opened", None, "")]));
         assert!(!all.has_changed().unwrap());
         assert!(!accounts.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_signal_is_watched_while_a_receiver_is_left() {
+        let signal = WriteSignal::new();
+        assert!(!signal.is_watched());
+
+        let all = signal.subscribe();
+        assert!(signal.is_watched());
+        drop(all);
+        assert!(!signal.is_watched());
+
+        let accounts = signal.subscribe_to(interest(&[EventFilter::by_type_raw("bank/Account")]));
+        assert!(signal.is_watched());
+        drop(accounts);
+        assert!(!signal.is_watched());
     }
 
     #[test]

@@ -728,6 +728,33 @@ pub async fn subscribe_low_latency<E: Executor + Clone>(executor: &E) -> anyhow:
     Ok(())
 }
 
+/// A setting of a sizing run, from the environment.
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// The processor time of the process so far (user and system).
+fn processor() -> std::time::Duration {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let ticks = |n: usize| {
+        fields
+            .get(n)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    // Clock ticks, 100 a second on Linux.
+    std::time::Duration::from_millis((ticks(11) + ticks(12)) * 10)
+}
+
 /// Not a scenario: prints what `SIZING_SUBSCRIPTIONS` subscriptions (default
 /// 47) that follow nothing written cost a store while `SIZING_WRITERS`
 /// writers (default 20) write `SIZING_EVENTS` single-event streams between
@@ -737,30 +764,6 @@ pub async fn subscribe_low_latency<E: Executor + Clone>(executor: &E) -> anyhow:
 pub async fn sizing_idle_subscriptions<E: Executor + Clone>(executor: &E) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
-    fn setting(name: &str, default: usize) -> usize {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    }
-    /// The processor time of the process so far (user and system).
-    fn processor() -> Duration {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-        let fields: Vec<&str> = stat
-            .rsplit(')')
-            .next()
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect();
-        let ticks = |n: usize| {
-            fields
-                .get(n)
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        // Clock ticks, 100 a second on Linux.
-        Duration::from_millis((ticks(11) + ticks(12)) * 10)
-    }
     async fn write<E: Executor + Clone>(executor: &E, run: &str, writers: usize, events: usize) {
         let mut tasks = Vec::new();
         for writer in 0..writers {
@@ -829,6 +832,49 @@ pub async fn sizing_idle_subscriptions<E: Executor + Clone>(executor: &E) -> any
             .as_secs_f64()
             * 1000.0
             / polls.max(1.0),
+    );
+    Ok(())
+}
+
+/// Not a scenario: prints what `SIZING_SUBSCRIPTIONS` subscriptions (default
+/// 50) at rest cost a store nobody writes to, over `SIZING_SECONDS` (default
+/// 30) — the statements the store ran, counted by `statements` (a counter the
+/// database keeps), and the processor of this process (issue #627). Run it
+/// from a multi-threaded test.
+pub async fn sizing_idle_polls<E, F, Fut>(executor: &E, statements: F) -> anyhow::Result<()>
+where
+    E: Executor + Clone,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<u64>>,
+{
+    use std::time::Duration;
+
+    let subscriptions = setting("SIZING_SUBSCRIPTIONS", 50);
+    let seconds = setting("SIZING_SECONDS", 30) as u64;
+
+    let mut running = Vec::new();
+    for n in 0..subscriptions {
+        running.push(
+            simple_explicit::subscription(format!("sizing-rest-{n}"))
+                .start(executor)
+                .await?,
+        );
+    }
+    // Their first passes are not what rest costs.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let (before, before_processor) = (statements().await?, processor());
+    tokio::time::sleep(Duration::from_secs(seconds)).await;
+    let (ran, ran_processor) = (statements().await? - before, processor() - before_processor);
+    for subscription in running {
+        subscription.shutdown().await.ok();
+    }
+
+    println!(
+        "{subscriptions} subscriptions at rest for {seconds}s: {:.1} statements a second, \
+         {:.2}% of a processor",
+        ran as f64 / seconds as f64,
+        ran_processor.as_secs_f64() * 100.0 / seconds as f64,
     );
     Ok(())
 }

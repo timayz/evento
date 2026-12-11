@@ -736,9 +736,10 @@ fn cursor_micros(cursor: &Value) -> Option<u64> {
 struct AtRest {
     /// The signal the worker wakes on.
     writes: tokio::sync::watch::Receiver<u64>,
-    /// Asks the executor for its stability watermark: the handle is not
-    /// generic over it.
-    stable: Box<dyn Fn() -> StableFuture + Send + Sync>,
+    /// Asks the executor for the stamp its signal is done with
+    /// ([`Executor::heard_timestamp`](crate::Executor::heard_timestamp)):
+    /// the handle is not generic over it.
+    heard: Box<dyn Fn() -> StableFuture + Send + Sync>,
 }
 
 type StableFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<u64>>> + Send>>;
@@ -1266,7 +1267,8 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
     /// Left alone it is 1s, and 5s over a store whose signal tells of
     /// every event
     /// ([`Executor::hears_every_write`](crate::Executor::hears_every_write):
-    /// an embedded store, and a cluster node over one): there a poll finds
+    /// an embedded store, a cluster node over one, and a SQL database,
+    /// whose executor polls it once for all): there a poll finds
     /// nothing a wake-up did not bring, and each one is a read of the store
     /// — with dozens of subscriptions at rest, most of what an idle process
     /// does (issue #610). A worker that lost its subscription to another
@@ -2550,9 +2552,9 @@ impl<E: Executor + 'static> SubscriptionBuilder<E> {
                     let executor = executor.clone();
                     AtRest {
                         writes,
-                        stable: Box::new(move || {
+                        heard: Box::new(move || {
                             let executor = executor.clone();
-                            Box::pin(async move { executor.stable_timestamp().await })
+                            Box::pin(async move { executor.heard_timestamp().await })
                         }),
                     }
                 });
@@ -3473,14 +3475,18 @@ impl Subscription {
     ///   nothing at or before `micros`;
     /// - over a store whose signal tells of every write
     ///   ([`Executor::hears_every_write`](crate::Executor::hears_every_write):
-    ///   an embedded store, a cluster node), while the worker rests on a
-    ///   pass that found nothing left and no write it follows was signalled
-    ///   since: once the stability watermark is past `micros`, or at once
-    ///   where there is none. The event must be in the store by then, as
-    ///   one whose write returned is; a stamp that names an event not
-    ///   written yet is passed as soon as the store is quiet.
+    ///   an embedded store, a cluster node, a SQL database), while the
+    ///   worker rests on a pass that found nothing left and no write it
+    ///   follows was signalled since: once the signal is done with the
+    ///   stamps up to `micros`
+    ///   ([`Executor::heard_timestamp`](crate::Executor::heard_timestamp):
+    ///   the stability watermark, or what the poll of a SQL database read
+    ///   up to), or at once where there is no such bound. The event must be
+    ///   in the store by then, as one whose write returned is; a stamp that
+    ///   names an event not written yet is passed as soon as the store is
+    ///   quiet.
     ///
-    /// Over another store (a SQL database, a remote one) a subscription
+    /// Over another store (a remote one) a subscription
     /// whose events stopped coming passes `micros` at its next poll. It
     /// waits for as long as it takes — on a handler that does not return,
     /// for good: bound it with a timeout.
@@ -3523,8 +3529,8 @@ impl Subscription {
     /// A worker rests on a pass that found nothing left to handle in the
     /// store. While no write it follows was signalled since that pass
     /// began, over a store whose signal tells of every write, that still
-    /// holds of every event in the store: of each one below the stability
-    /// watermark, under which no other will come.
+    /// holds of every event in the store: of each one below the stamp the
+    /// signal is done with, under which no other will come untold.
     async fn rest(&self, micros: u64) -> Rest {
         let Some(at_rest) = self.at_rest.get() else {
             return Rest::Busy;
@@ -3536,17 +3542,17 @@ impl Subscription {
         if !quiet() {
             return Rest::Busy;
         }
-        let Ok(stable) = (at_rest.stable)().await else {
+        let Ok(heard) = (at_rest.heard)().await else {
             return Rest::Busy;
         };
-        // A write signalled while the watermark was asked for may be one
-        // below it.
+        // A write signalled while the bound was asked for may be one below
+        // it.
         if !quiet() {
             return Rest::Busy;
         }
-        match stable {
-            Some(stable) if stable <= micros => Rest::Until(
-                Duration::from_micros(micros - stable).clamp(GATED_RETRY_MIN, GATED_RETRY_MAX),
+        match heard {
+            Some(heard) if heard <= micros => Rest::Until(
+                Duration::from_micros(micros - heard).clamp(GATED_RETRY_MIN, GATED_RETRY_MAX),
             ),
             _ => Rest::Past,
         }
@@ -4377,6 +4383,9 @@ mod tests {
         /// The stability watermark, in milliseconds; none while zero (see
         /// [`Ledger::stable`]).
         stable: std::sync::atomic::AtomicU64,
+        /// The stamp the signal is done with, in milliseconds; the
+        /// watermark while zero (see [`Ledger::polled`]).
+        polled: std::sync::atomic::AtomicU64,
     }
 
     impl Ledger {
@@ -4403,6 +4412,7 @@ mod tests {
                 away: AtomicBool::new(false),
                 unreached: AtomicBool::new(false),
                 stable: Default::default(),
+                polled: Default::default(),
             }))
         }
 
@@ -4465,6 +4475,13 @@ mod tests {
             self.0.stable.store(millis, Ordering::SeqCst);
         }
 
+        /// Makes the signal tell of the writes after the fact, as a store
+        /// polled for those of other processes does: it is done with the
+        /// stamps below `millis`.
+        fn polled(&self, millis: u64) {
+            self.0.polled.store(millis, Ordering::SeqCst);
+        }
+
         /// Whether the cursor is past every event.
         async fn drained(&self) -> bool {
             let after = self.0.cursor.lock().unwrap().clone();
@@ -4497,6 +4514,12 @@ mod tests {
         async fn stable_timestamp(&self) -> anyhow::Result<Option<u64>> {
             let millis = self.0.stable.load(Ordering::SeqCst);
             Ok((millis > 0).then_some(millis * 1_000))
+        }
+        async fn heard_timestamp(&self) -> anyhow::Result<Option<u64>> {
+            match self.0.polled.load(Ordering::SeqCst) {
+                0 => self.stable_timestamp().await,
+                millis => Ok(Some(millis * 1_000)),
+            }
         }
         fn write_watch_for(
             &self,
@@ -5083,6 +5106,7 @@ mod tests {
             away: AtomicBool::new(false),
             unreached: AtomicBool::new(false),
             stable: Default::default(),
+            polled: Default::default(),
         }));
         let mut builder = Flaky::default().builder("sagas");
 
@@ -5344,6 +5368,41 @@ mod tests {
         assert!(matches!(subscription.rest(8_000_000).await, Rest::Busy));
         subscription.handled_through(8_000_000).await.unwrap();
         assert_eq!(subscription.progress().borrow().handled_before, 20_000_000);
+
+        subscription.shutdown().await.unwrap();
+    }
+
+    /// Issue #627: a store polled for the writes of other processes tells
+    /// of an event after it is stable. A worker at rest is past a stamp
+    /// once the poll read up to it, not once the watermark is: an event
+    /// between the two may be one it follows and was not woken for yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_at_rest_waits_for_what_the_signal_is_done_with() {
+        let _unlogged = unlogged().await;
+        let store = Ledger::of(2).heard();
+        store.stable(5_000);
+        store.polled(5_000);
+        let subscription = Flaky::default()
+            .builder("sagas")
+            .poll_interval(Duration::from_secs(3600))
+            .start(&store)
+            .await
+            .unwrap();
+        settle().await;
+        let reads = store.reads();
+
+        // The watermark goes on, the poll has yet to.
+        store.stable(9_000);
+        {
+            let waiting = subscription.handled_through(7_000_000);
+            tokio::pin!(waiting);
+            tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                .await
+                .expect_err("the poll read up to 5 s");
+            store.polled(7_001);
+            waiting.await.unwrap();
+        }
+        assert_eq!(store.reads(), reads, "no pass and no read");
 
         subscription.shutdown().await.unwrap();
     }
