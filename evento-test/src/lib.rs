@@ -879,6 +879,101 @@ where
     Ok(())
 }
 
+/// Handles the `Placed` events of `sizing/Order` by doing nothing.
+struct Placed;
+
+impl<E: Executor> evento::subscription::Handler<E> for Placed {
+    fn handle<'a>(
+        &'a self,
+        _context: &'a evento::subscription::Context<'a, E>,
+        _event: &'a Event,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn aggregate_type(&self) -> &'static str {
+        "sizing/Order"
+    }
+
+    fn event_name(&self) -> &'static str {
+        "Placed"
+    }
+}
+
+/// Not a scenario: prints what draining a backlog of `SIZING_EVENTS` events
+/// (default 6,000) costs a store, by a subscription that goes on from the
+/// cursor it holds and by one that reads it before every chunk, in chunks of
+/// one event and of 300 — the statements the store ran, counted by
+/// `statements` (a counter the database keeps, or zero where it keeps none),
+/// and the time it took (issue #629). Each is run twice, in turn: a database
+/// tells its counters late, so the first run of a chunk size is also charged
+/// some of what ran before it.
+pub async fn sizing_drain<E, F, Fut>(executor: &E, statements: F) -> anyhow::Result<()>
+where
+    E: Executor + Clone,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<u64>>,
+{
+    use std::time::{Duration, Instant};
+
+    let events = setting("SIZING_EVENTS", 6_000);
+    let writers: Vec<_> = (0..20)
+        .map(|writer| {
+            let executor = executor.clone();
+            tokio::spawn(async move {
+                for n in 0..events / 20 {
+                    let event = Event {
+                        id: ulid::Ulid::generate(),
+                        aggregate_id: format!("drain-{writer}-{n}"),
+                        aggregate_type: "sizing/Order".to_owned(),
+                        version: 1,
+                        name: "Placed".to_owned(),
+                        ..Default::default()
+                    };
+                    executor.write(vec![event]).await.expect("write");
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.expect("writer panicked");
+    }
+    // Past the stability watermark of a store that has one, and the
+    // counters of the writes' sessions told.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    for chunk_size in [1, 300] {
+        for reread in [false, true, false, true] {
+            let mut builder = evento::subscription::SubscriptionBuilder::new(format!(
+                "sizing-drain-{chunk_size}-{reread}-{}",
+                ulid::Ulid::generate()
+            ))
+            .handler(Placed)
+            .chunk_size(chunk_size);
+            if reread {
+                builder = builder.reread_cursor();
+            }
+            let (before, started) = (statements().await?, Instant::now());
+            builder.run_once(executor).await?;
+            let took = started.elapsed();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let ran = statements().await?.saturating_sub(before);
+            println!(
+                "{events} events in chunks of {chunk_size}, cursor {}: {took:.2?}, \
+                 {:.1} µs an event, {:.3} statements an event",
+                if reread {
+                    "read before every chunk"
+                } else {
+                    "held"
+                },
+                took.as_secs_f64() * 1e6 / events as f64,
+                ran as f64 / events as f64,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Scenario: a subscription only receives events matching its routing key.
 pub async fn subscribe_routing_key<E: Executor + Clone>(executor: &E) -> anyhow::Result<()> {
     let cmd = bank::Command(executor.clone());

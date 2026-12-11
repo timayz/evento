@@ -492,3 +492,22 @@ async fn sizing_idle_polls() -> anyhow::Result<()> {
     };
     evento_test::sizing_idle_polls(&Sql::<sqlx::Postgres>::from(pool.clone()), statements).await
 }
+
+/// Not a test: what draining a backlog costs a Postgres database, with the
+/// cursor held and read before every chunk (#629).
+/// `cargo test -p evento-sql --test postgres sizing_drain -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, not a test"]
+async fn sizing_drain() -> anyhow::Result<()> {
+    let pool = create_postgres_pool("sizing_drain").await?;
+    let statements = || async {
+        let (ran,): (i64,) = sqlx::query_as(
+            "SELECT (xact_commit + xact_rollback)::BIGINT FROM pg_stat_database \
+             WHERE datname = current_database()",
+        )
+        .fetch_one(&pool)
+        .await?;
+        Ok(ran as u64)
+    };
+    evento_test::sizing_drain(&Sql::<sqlx::Postgres>::from(pool.clone()), statements).await
+}

@@ -528,7 +528,9 @@ pub trait Executor: Send + Sync + 'static {
 
     /// Fetches subscriber fencing state and cursor together.
     ///
-    /// The subscription loop calls this once per pass; backends should
+    /// A subscription's worker calls this where it does not hold its cursor
+    /// already — on its first pass, and on those its poll interval starts
+    /// (see `SubscriptionBuilder::reread_cursor`); backends should
     /// override it to answer from a single query instead of the default's two
     /// round trips. The cursor is only meaningful while `running` is true, so
     /// the default skips fetching it for a fenced-out worker.
