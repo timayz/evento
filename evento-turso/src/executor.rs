@@ -1333,13 +1333,17 @@ mod tests {
         filters: &[EventFilter],
         cursor: Option<Value>,
     ) -> anyhow::Result<(String, Vec<String>)> {
-        let mut reader = read_reader(
-            Some(filters),
-            Some(&RoutingKey::All),
-            &TenantFilter::All,
-            None,
-        );
-        reader.args(Args::forward(300, cursor));
+        read_plan_under(store, filters, &RoutingKey::All, Args::forward(300, cursor)).await
+    }
+
+    async fn read_plan_under(
+        store: &Turso,
+        filters: &[EventFilter],
+        routing_key: &RoutingKey,
+        args: Args,
+    ) -> anyhow::Result<(String, Vec<String>)> {
+        let mut reader = read_reader(Some(filters), Some(routing_key), &TenantFilter::All, None);
+        reader.args(args);
         let (prepared, _) = reader.prepared::<EventRow>()?;
         let plan = prepared.explain(&store.connect()?).await?;
         Ok((prepared.sql().to_owned(), plan))
@@ -1436,6 +1440,54 @@ mod tests {
             "{plan:#?}"
         );
         assert_eq!(count(&plan, "MULTI-INDEX OR"), 0, "{plan:#?}");
+        Ok(())
+    }
+
+    /// A subscription reads under a routing key most of the time: its
+    /// executor's default, or none. With no index carrying the name and the
+    /// key together the read sought one and filtered the other, row by row:
+    /// every event of the type past the cursor, whatever its name (#635).
+    /// The plan showed a seek all the same, so the index is named here.
+    #[tokio::test]
+    async fn a_read_by_event_under_a_routing_key_seeks_the_key_too() -> anyhow::Result<()> {
+        let (store, cursor) = store().await?;
+        let one = [EventFilter::by_event_raw("demo/Page", "Edited")];
+        let several = [
+            EventFilter::by_event_raw("demo/Page", "Edited"),
+            EventFilter::by_event_raw("demo/Comment", "Posted"),
+        ];
+        for routing_key in [
+            RoutingKey::Value(None),
+            RoutingKey::Value(Some("eu".to_owned())),
+        ] {
+            for (filters, arms) in [(&one[..], 1), (&several[..], 2)] {
+                // A pass, and the forward read of `lag()`.
+                let args = Args::forward(1, Some(cursor.clone()));
+                let (_, plan) = read_plan_under(&store, filters, &routing_key, args).await?;
+                assert_eq!(
+                    count(
+                        &plan,
+                        "idx_event_type_name_routing_cursor \
+                         (aggregator_type=? AND name=? AND routing_key=? AND timestamp>=?)"
+                    ),
+                    arms,
+                    "{routing_key:?}: {plan:#?}"
+                );
+                // The newest event followed, as `lag()` and a start from
+                // the latest read it.
+                let args = Args::backward(1, None);
+                let (_, plan) = read_plan_under(&store, filters, &routing_key, args).await?;
+                assert_eq!(
+                    count(
+                        &plan,
+                        "idx_event_type_name_routing_cursor \
+                         (aggregator_type=? AND name=? AND routing_key=?)"
+                    ),
+                    arms,
+                    "{routing_key:?}: {plan:#?}"
+                );
+            }
+        }
         Ok(())
     }
 

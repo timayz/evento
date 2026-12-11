@@ -71,6 +71,8 @@
 //! - [`M0010`] - Adds `idx_event_cursor`, so an unfiltered read of the whole log (the
 //!   cluster's join copy) seeks its cursor instead of scanning and sorting the table
 //! - [`M0011`] - Adds the `dead_letter` table: the events a subscription gave up on
+//! - [`M0012`] - Adds `idx_event_type_name_routing_cursor`, so a subscription's reads by
+//!   event name under a routing key seek the key too instead of filtering it row by row
 //!
 //! # Database Schema
 //!
@@ -158,6 +160,7 @@ mod m0008;
 mod m0009;
 mod m0010;
 mod m0011;
+mod m0012;
 mod step;
 
 #[cfg(feature = "cluster")]
@@ -173,6 +176,7 @@ pub use m0008::M0008;
 pub use m0009::M0009;
 pub use m0010::M0010;
 pub use m0011::M0011;
+pub use m0012::M0012;
 
 /// Creates a new [`Migrator`] instance with all Evento migrations registered.
 ///
@@ -223,6 +227,7 @@ where
     M0009: sqlx_migrator::Migration<DB>,
     M0010: sqlx_migrator::Migration<DB>,
     M0011: sqlx_migrator::Migration<DB>,
+    M0012: sqlx_migrator::Migration<DB>,
 {
     let mut migrator = Migrator::default();
     migrator.add_migration(Box::new(InitMigration))?;
@@ -236,6 +241,7 @@ where
     migrator.add_migration(Box::new(M0009))?;
     migrator.add_migration(Box::new(M0010))?;
     migrator.add_migration(Box::new(M0011))?;
+    migrator.add_migration(Box::new(M0012))?;
     Ok(migrator)
 }
 
@@ -286,6 +292,7 @@ where
     M0009: sqlx_migrator::Migration<DB>,
     M0010: sqlx_migrator::Migration<DB>,
     M0011: sqlx_migrator::Migration<DB>,
+    M0012: sqlx_migrator::Migration<DB>,
     ClusterMigration: sqlx_migrator::Migration<DB>,
 {
     let mut migrator = Migrator::default();
@@ -300,6 +307,7 @@ where
     migrator.add_migration(Box::new(M0009))?;
     migrator.add_migration(Box::new(M0010))?;
     migrator.add_migration(Box::new(M0011))?;
+    migrator.add_migration(Box::new(M0012))?;
     // The optional evento-cluster consensus-journal tables.
     migrator.add_migration(Box::new(ClusterMigration))?;
     Ok(migrator)

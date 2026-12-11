@@ -97,6 +97,11 @@ const EVENT_CURSOR: Migration<'static> = up_file!("../migrations/0004_event_curs
 /// `dead_letter`: the events a subscription gave up on.
 const DEAD_LETTER: Migration<'static> = up_file!("../migrations/0005_dead_letter.sql");
 
+/// `idx_event_type_name_routing_cursor`: a subscription's reads by event name
+/// under a routing key seek the key too, instead of filtering it row by row.
+const EVENT_TYPE_NAME_ROUTING_CURSOR: Migration<'static> =
+    up_file!("../migrations/0006_event_type_name_routing_cursor.sql");
+
 /// The cluster journal's tables (feature `cluster`).
 #[cfg(feature = "cluster")]
 const CLUSTER: Migration<'static> = up_file!("../migrations/0002_cluster.sql");
@@ -107,7 +112,13 @@ const CLUSTER: Migration<'static> = up_file!("../migrations/0002_cluster.sql");
 /// [`Migrations`] (under its own name) can share the database.
 pub const MIGRATIONS: Migrations<'static> = Migrations::new(
     "evento",
-    &[INIT, EVENT_TYPE_NAME_CURSOR, EVENT_CURSOR, DEAD_LETTER],
+    &[
+        INIT,
+        EVENT_TYPE_NAME_CURSOR,
+        EVENT_CURSOR,
+        DEAD_LETTER,
+        EVENT_TYPE_NAME_ROUTING_CURSOR,
+    ],
 );
 
 /// The cluster journal's schema migrations, under the app name

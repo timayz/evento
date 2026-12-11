@@ -195,6 +195,7 @@ async fn the_crate_schema_applies_to_a_fresh_database() {
             "idx_event_type_id_tenant_cursor",
             "idx_event_type_id_tenant_version",
             "idx_event_type_name_cursor",
+            "idx_event_type_name_routing_cursor",
             "idx_event_type_routing_cursor",
             "idx_event_type_tenant_cursor",
         ]
