@@ -1986,6 +1986,51 @@ mod tests {
         Ok(())
     }
 
+    /// A subscription reads under a routing key most of the time: its
+    /// executor's default, or none. With no index carrying the name and the
+    /// key together the read sought one and filtered the other, row by row:
+    /// every event of the type past the cursor, whatever its name (#635).
+    /// The plan showed a seek all the same, so the index is named here.
+    #[tokio::test]
+    async fn a_read_by_event_under_a_routing_key_seeks_the_key_too() -> anyhow::Result<()> {
+        let store = store().await?;
+        let cursor = head(&store).await?;
+        let filters = [EventFilter::by_event_raw("demo/Page", "Edited")];
+        for routing_key in [
+            RoutingKey::Value(None),
+            RoutingKey::Value(Some("eu".to_owned())),
+        ] {
+            // A pass, and the forward read of `lag()`.
+            let mut reader =
+                read_reader(Some(&filters), Some(&routing_key), &TenantFilter::All, None);
+            reader.forward(1, Some(cursor.clone()));
+            let (statement, _) = reader.prepared::<SqlEvent, SqlEvent>()?;
+            assert_eq!(
+                plan(&store, &statement).await?,
+                vec![
+                    "SEARCH event USING INDEX idx_event_type_name_routing_cursor \
+                     (aggregator_type=? AND name=? AND routing_key=? AND timestamp>?)"
+                ],
+                "{routing_key:?}"
+            );
+            // The newest event followed, as `lag()` and a start from the
+            // latest read it.
+            let mut reader =
+                read_reader(Some(&filters), Some(&routing_key), &TenantFilter::All, None);
+            reader.backward(1, None);
+            let (statement, _) = reader.prepared::<SqlEvent, SqlEvent>()?;
+            assert_eq!(
+                plan(&store, &statement).await?,
+                vec![
+                    "SEARCH event USING INDEX idx_event_type_name_routing_cursor \
+                     (aggregator_type=? AND name=? AND routing_key=?)"
+                ],
+                "{routing_key:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// The join copy (`evento-cluster`'s `snapshot_page`) reads the whole log
     /// — no filters, every routing key, every tenant — in cursor order, a
     /// page at a time. Without an index led by the cursor each page scanned

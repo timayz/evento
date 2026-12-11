@@ -10,7 +10,7 @@ use evento::{
     cursor::{Args, Order, ReadResult, Value},
     sql::{Reader, Sql},
     sql_migrator::{
-        InitMigration, M0002, M0003, M0004, M0005, M0006, M0007, M0008, M0009, M0010, M0011,
+        InitMigration, M0002, M0003, M0004, M0005, M0006, M0007, M0008, M0009, M0010, M0011, M0012,
     },
     Event, EventFilter, Executor, RoutingKey, TenantFilter,
 };
@@ -302,6 +302,7 @@ where
     M0009: sqlx_migrator::Migration<DB>,
     M0010: sqlx_migrator::Migration<DB>,
     M0011: sqlx_migrator::Migration<DB>,
+    M0012: sqlx_migrator::Migration<DB>,
     DB: sqlx_migrator::migrator::SupportedDatabase,
     sqlx_migrator::Migrator<DB>: Default,
 {
@@ -427,6 +428,7 @@ where
     M0009: sqlx_migrator::Migration<DB>,
     M0010: sqlx_migrator::Migration<DB>,
     M0011: sqlx_migrator::Migration<DB>,
+    M0012: sqlx_migrator::Migration<DB>,
     DB: sqlx_migrator::migrator::SupportedDatabase,
     sqlx_migrator::Migrator<DB>: Default,
 {
@@ -498,8 +500,8 @@ where
     Ok(rows.into_iter().map(|(name,)| name).collect())
 }
 
-/// The fresh schema has the eight `event` indexes; reverting `m0010` then
-/// `m0009` takes one away each, and re-applying restores both.
+/// The fresh schema has the nine `event` indexes; reverting `m0012`, `m0010`
+/// then `m0009` takes one away each, and re-applying restores them.
 pub async fn m0009_round_trip<DB>(pool: Pool<DB>) -> anyhow::Result<()>
 where
     DB: Database,
@@ -518,6 +520,7 @@ where
     M0009: sqlx_migrator::Migration<DB>,
     M0010: sqlx_migrator::Migration<DB>,
     M0011: sqlx_migrator::Migration<DB>,
+    M0012: sqlx_migrator::Migration<DB>,
     DB: sqlx_migrator::migrator::SupportedDatabase,
     sqlx_migrator::Migrator<DB>: Default,
 {
@@ -528,6 +531,7 @@ where
         "idx_event_type_id_tenant_cursor",
         "idx_event_type_id_tenant_version",
         "idx_event_type_name_cursor",
+        "idx_event_type_name_routing_cursor",
         "idx_event_type_routing_cursor",
         "idx_event_type_tenant_cursor",
     ];
@@ -536,9 +540,18 @@ where
     let migrator = evento::sql_migrator::new::<DB>()?;
     let mut conn = pool.acquire().await?;
     migrator
+        .run(&mut *conn, &Plan::revert_name("main", Some("m0012")))
+        .await?;
+    let without_routing: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|name| *name != "idx_event_type_name_routing_cursor")
+        .collect();
+    assert_eq!(event_indexes(&pool).await?, without_routing);
+    migrator
         .run(&mut *conn, &Plan::revert_name("main", Some("m0010")))
         .await?;
-    let without_cursor: Vec<&str> = all
+    let without_cursor: Vec<&str> = without_routing
         .iter()
         .copied()
         .filter(|name| *name != "idx_event_cursor")
