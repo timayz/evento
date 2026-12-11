@@ -16,6 +16,7 @@
 //! `SIZING_SUBSCRIPTIONS` is how many subscriptions each node runs over its
 //! own copy, with nothing to handle (0), each following `SIZING_HANDLERS`
 //! events (8): what an application's workers cost a node at rest.
+//! `SIZING_NO_POLL=true` starts them with `no_fallback_poll` (#630).
 //! `SIZING_NODES` starts that many of the three (3): what a node costs while
 //! it reaches no majority. `SIZING_THREADS` is each node's worker threads
 //! (2), `SIZING_IDLE_SECS` how long the nodes are left alone once their keys
@@ -140,6 +141,9 @@ async fn node<E: ClusterBackend + Executor + Clone>(
         let mut builder = SubscriptionBuilder::new(format!("sizing-idle-{n}"));
         for handler in 0..env("SIZING_HANDLERS", 8usize) {
             builder = builder.handler(Idle(format!("Idle{handler}").leak()));
+        }
+        if env("SIZING_NO_POLL", false) {
+            builder = builder.no_fallback_poll();
         }
         subscriptions.push(builder.start(&local).await.unwrap());
     }
