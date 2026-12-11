@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use evento_cluster::host::Settings;
 use evento_cluster::{keys, lease, Cluster, ClusterExecutor, Covering, NodeConfig};
+use evento_core::cursor::Args;
 use evento_core::subscription::{Context, Handler, State, SubscriptionBuilder};
-use evento_core::{Event, Executor, WriteError};
+use evento_core::{Event, EventFilter, Executor, TenantFilter, WriteError};
 use evento_fjall::Fjall;
 
 use common::addrs::free_addr;
@@ -683,5 +684,85 @@ async fn a_supervised_subscription_keeps_its_key_and_says_how_it_stands() {
         matches!(run.state(), State::Stopped(_)),
         "a handle kept shows its subscription stopped"
     );
+    cluster.shutdown().await;
+}
+
+/// Follows an aggregate nothing is written to.
+struct Elsewhere;
+
+impl<E: Executor> Handler<E> for Elsewhere {
+    fn handle<'a>(
+        &'a self,
+        _context: &'a Context<'a, E>,
+        _event: &'a Event,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn aggregate_type(&self) -> &'static str {
+        "test/Cart"
+    }
+
+    fn event_name(&self) -> &'static str {
+        "Filled"
+    }
+}
+
+/// Issue #626: what waits for a node's subscriptions to hold an event just
+/// written asked each for its lag again and again, three reads a call. The
+/// one that follows the event says when it is past it, and the one that
+/// does not is past it once the node's stable point is, with no pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_subscriptions_of_a_node_are_waited_for_past_an_event() {
+    let root = temp_root("handled-through");
+    let store = Fjall::open(root.join("store")).unwrap();
+    let (cluster, executor) = Cluster::builder(store)
+        .serves(["here"])
+        .open()
+        .await
+        .unwrap();
+
+    let handled: Handled = Arc::default();
+    let orders = SubscriptionBuilder::new("orders")
+        .handler(Recorder {
+            node: 0,
+            handled: handled.clone(),
+        })
+        .any_routing_key()
+        .start(&executor)
+        .await
+        .unwrap();
+    let carts = SubscriptionBuilder::new("carts")
+        .handler(Elsewhere)
+        .any_routing_key()
+        .start(&executor)
+        .await
+        .unwrap();
+
+    executor.write(vec![event("placed", "here")]).await.unwrap();
+    let written = executor
+        .read(
+            Some(Arc::from([EventFilter::by_id_raw(AGG, "placed")])),
+            None,
+            TenantFilter::All,
+            Args::forward(1, None),
+            None,
+        )
+        .await
+        .unwrap();
+    let stamp = written.edges[0].node.timestamp_micros();
+
+    // Under the five seconds the subscription at rest polls at.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        orders.handled_through(stamp).await.unwrap();
+        carts.handled_through(stamp).await.unwrap();
+    })
+    .await
+    .expect("both are past the event");
+    assert_eq!(*handled.lock().unwrap(), [(0, "placed".to_owned())]);
+    assert!(orders.progress().borrow().is_past(stamp));
+
+    orders.shutdown().await.unwrap();
+    carts.shutdown().await.unwrap();
     cluster.shutdown().await;
 }

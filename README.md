@@ -419,6 +419,19 @@ that never returns shows as an event waiting longer and longer. For a subscripti
 stopped, or that another process runs, `builder.lag(&executor)` answers the same from the
 stored cursor.
 
+`lag()` reads the store each time, which suits a status page. What waits for a read model
+to hold an event just written, before telling a page to read it again, asks
+`subscription.handled_through(event.timestamp_micros()).await` instead: it returns once
+every event the subscription follows stamped there or before was handled, and reads
+nothing. The worker tells how far it got as it acknowledges
+(`subscription.progress()`, a watch of a
+[`Progress`](https://docs.rs/evento/latest/evento/subscription/struct.Progress.html)),
+and a subscription that does not follow the event is past it as soon as nothing it follows
+is left before it — at the stability watermark on a cluster node, at once on an embedded
+store, at its next poll on a SQL or remote one. So it can be asked of every read model
+without knowing which follow the event. It fails with the `StopReason` when the worker
+stopped first, and waits for as long as a handler takes: bound it with a timeout.
+
 `.data(v)` stores `v` under its own type; a handler reads it back with
 `ctx.extract::<T>()`, or `ctx.try_extract::<T>()?` to get an error instead of a panic
 when it was never registered. Extraction clones, so the type should be `Clone` and cheap
@@ -792,6 +805,7 @@ plus the [`bank-axum-cluster`](examples/bank-axum-cluster) 3-node demo.
 | Keep a subscription going after a failure | `.supervised()` (+ `.restart_backoff(min, max)`) |
 | How a subscription stands (status page) | `subscription.state()` → `State::{Running, Restarting, Stopped}` |
 | How far behind a subscription is, now | `subscription.lag().await?` / `builder.lag(exec).await?` → `Lag` |
+| Wait until a subscription handled an event, at no read | `subscription.handled_through(event.timestamp_micros()).await` (`subscription.progress()` to watch) |
 | Live bridge (SSE/WebSocket) | `.live(exec)` = `.ephemeral().start_from_latest().start(exec)` |
 | Skip history on a new subscription | `.start_from_latest()` |
 | Stop a subscription from inside a handler | `ctx.stop()` |
