@@ -585,13 +585,25 @@ fn insert_error(err: turso::Error) -> WriteError {
 
 /// The reader of a filtered read: one arm per condition of
 /// [`filter_conditions`], each the event columns under its condition and the
-/// exclusive `to_micros` bound — see [`Reader::arms`].
+/// exclusive `to_micros` bound — see [`Reader::arms`] —, paged by `args`.
+///
+/// A read from no cursor has no keyset predicate, and with nothing said of
+/// the timestamp Turso's planner does not look for the index that carries
+/// the order: it takes the first one that serves the filter and sorts what
+/// it finds. For a read by type that is every event of the type, read and
+/// sorted for the one or two rows of the page (#631) — the newest event a
+/// subscription follows, as `lag()` asks it, and the first pass of a
+/// subscription that never acknowledged. So each arm of such a read says
+/// `timestamp >= 0`, which every event meets: the bound the keyset leads
+/// with when there is a cursor, and the planner's choice with it.
 fn read_reader(
     aggregators: Option<&[EventFilter]>,
     routing_key: Option<&RoutingKey>,
     tenant: &TenantFilter,
     to_micros: Option<u64>,
+    args: Args,
 ) -> Reader {
+    let from_cursor = args.after.is_some() || args.before.is_some();
     let arms = filter_conditions(aggregators, routing_key, tenant)
         .into_iter()
         .map(|cond| {
@@ -600,6 +612,9 @@ fn read_reader(
                 .from(EventTable::Table)
                 .cond_where(cond)
                 .to_owned();
+            if !from_cursor {
+                statement.and_where(Expr::col(EventTable::Timestamp).gte(0));
+            }
             if let Some(bound) = to_micros {
                 // Exclusive bound on the event stamp (`ts` seconds + `subsec`
                 // milliseconds): stamp < bound ⇔ ts < bound_secs, or ts =
@@ -619,7 +634,9 @@ fn read_reader(
             statement
         })
         .collect();
-    Reader::arms(arms)
+    let mut reader = Reader::arms(arms);
+    reader.args(args);
+    reader
 }
 
 /// The `MAX(timestamp)` of the events under the filters: one `MAX` per arm of
@@ -665,13 +682,13 @@ impl Executor for Turso {
         args: Args,
         to_micros: Option<u64>,
     ) -> anyhow::Result<ReadResult<Event>> {
-        let mut reader = read_reader(
+        let reader = read_reader(
             aggregators.as_deref(),
             routing_key.as_ref(),
             &tenant,
             to_micros,
+            args,
         );
-        reader.args(args);
         Ok(reader
             .execute_on::<EventRow, _>(&self.reader()?)
             .await?
@@ -1342,8 +1359,13 @@ mod tests {
         routing_key: &RoutingKey,
         args: Args,
     ) -> anyhow::Result<(String, Vec<String>)> {
-        let mut reader = read_reader(Some(filters), Some(routing_key), &TenantFilter::All, None);
-        reader.args(args);
+        let reader = read_reader(
+            Some(filters),
+            Some(routing_key),
+            &TenantFilter::All,
+            None,
+            args,
+        );
         let (prepared, _) = reader.prepared::<EventRow>()?;
         let plan = prepared.explain(&store.connect()?).await?;
         Ok((prepared.sql().to_owned(), plan))
@@ -1406,6 +1428,57 @@ mod tests {
         Ok(())
     }
 
+    /// A read by type from no cursor — the newest event a subscription
+    /// follows, as `lag()` and a start from the latest read it, and the
+    /// first pass of a subscription that never acknowledged — walks the
+    /// index that carries the order from one end. With nothing said of the
+    /// timestamp the planner took the stream index and sorted every event of
+    /// the type (#631).
+    #[tokio::test]
+    async fn a_read_by_type_from_no_cursor_walks_the_cursor_index() -> anyhow::Result<()> {
+        let (store, _) = store().await?;
+        let one = [EventFilter::by_type_raw("demo/Page")];
+        let several = [
+            EventFilter::by_type_raw("demo/Page"),
+            EventFilter::by_type_raw("demo/Comment"),
+        ];
+        for args in [Args::backward(1, None), Args::forward(300, None)] {
+            let (_, plan) = read_plan_under(&store, &one, &RoutingKey::All, args.clone()).await?;
+            assert_eq!(
+                plan,
+                ["SEARCH event USING INDEX idx_event_type_cursor (aggregator_type=? AND timestamp>=?)"],
+                "{args:?}"
+            );
+            let (_, plan) =
+                read_plan_under(&store, &several, &RoutingKey::All, args.clone()).await?;
+            assert_eq!(
+                count(
+                    &plan,
+                    "idx_event_type_cursor (aggregator_type=? AND timestamp>=?)"
+                ),
+                2,
+                "{args:?}: {plan:#?}"
+            );
+            // The arms' top rows are sorted again: the one sort of the page.
+            assert_eq!(count(&plan, "SORTER"), 1, "{args:?}: {plan:#?}");
+
+            // Under a routing key, the index that carries it.
+            for routing_key in [
+                RoutingKey::Value(None),
+                RoutingKey::Value(Some("eu".to_owned())),
+            ] {
+                let (_, plan) = read_plan_under(&store, &one, &routing_key, args.clone()).await?;
+                assert_eq!(
+                    plan,
+                    ["SEARCH event USING INDEX idx_event_type_routing_cursor \
+                      (aggregator_type=? AND routing_key=? AND timestamp>=?)"],
+                    "{args:?} under {routing_key:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_read_over_several_arms_seeks_each() -> anyhow::Result<()> {
         let (store, cursor) = store().await?;
@@ -1434,7 +1507,7 @@ mod tests {
         assert_eq!(
             count(
                 &plan,
-                "idx_event_type_name_cursor (aggregator_type=? AND name=?)"
+                "idx_event_type_name_cursor (aggregator_type=? AND name=? AND timestamp>=?)"
             ),
             3,
             "{plan:#?}"
@@ -1481,7 +1554,7 @@ mod tests {
                     count(
                         &plan,
                         "idx_event_type_name_routing_cursor \
-                         (aggregator_type=? AND name=? AND routing_key=?)"
+                         (aggregator_type=? AND name=? AND routing_key=? AND timestamp>=?)"
                     ),
                     arms,
                     "{routing_key:?}: {plan:#?}"
@@ -1499,8 +1572,13 @@ mod tests {
     async fn an_unfiltered_read_seeks_the_cursor() -> anyhow::Result<()> {
         let (store, cursor) = store().await?;
         let unfiltered = |after: Option<Value>| {
-            let mut reader = read_reader(None, None, &TenantFilter::All, None);
-            reader.args(Args::forward(300, after));
+            let reader = read_reader(
+                None,
+                None,
+                &TenantFilter::All,
+                None,
+                Args::forward(300, after),
+            );
             let (prepared, _) = reader.prepared::<EventRow>()?;
             assert!(!prepared.sql().contains("UNION"), "{}", prepared.sql());
             anyhow::Ok(prepared)
@@ -1515,7 +1593,10 @@ mod tests {
         assert_no_scan(&plan);
         // The first page: the index walked from its start, no sort.
         let plan = unfiltered(None)?.explain(&store.connect()?).await?;
-        assert_eq!(plan, ["SCAN event USING INDEX idx_event_cursor"]);
+        assert_eq!(
+            plan,
+            ["SEARCH event USING INDEX idx_event_cursor (timestamp>=?)"]
+        );
         Ok(())
     }
 
@@ -1526,18 +1607,22 @@ mod tests {
             EventFilter::exact_raw("demo/Page", "p1", "Created"),
             EventFilter::exact_raw("demo/Page", "p1", "Edited"),
         ];
-        let mut reader = read_reader(
+        let reader = read_reader(
             Some(&filters),
             Some(&RoutingKey::All),
             &TenantFilter::Only("".into()),
             None,
+            Args::forward(300, None),
         );
-        reader.args(Args::forward(300, None));
         let (prepared, _) = reader.prepared::<EventRow>()?;
         assert!(!prepared.sql().contains("UNION"), "{}", prepared.sql());
         let plan = prepared.explain(&store.connect()?).await?;
         assert_eq!(
-            count(&plan, "idx_event_type_id_tenant_cursor (aggregator_type=? AND aggregator_id=? AND tenant=?)"),
+            count(
+                &plan,
+                "idx_event_type_id_tenant_cursor \
+                 (aggregator_type=? AND aggregator_id=? AND tenant=? AND timestamp>=?)"
+            ),
             1,
             "{plan:#?}"
         );
