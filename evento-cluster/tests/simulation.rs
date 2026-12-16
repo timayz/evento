@@ -7508,6 +7508,29 @@ async fn a_dependency_is_judged_under_every_layout_it_may_have_been_planned_unde
     }
 }
 
+/// A re-sharding seed (#643, the nightly run) where two replicas were added
+/// at once, one after the other, to a shard of three with one replica cut
+/// off from the two others — which had committed a write between them. Both
+/// new replicas joined through the one cut off, and the three of them, a
+/// quorum of the five, committed another write at its version.
+const SECOND_ADDITION_SEEDS: [u64; 1] = [9412507829486521662];
+
+#[tokio::test(start_paused = true)]
+async fn a_second_addition_drains_the_writes_from_before_the_first() {
+    for &seed in &SECOND_ADDITION_SEEDS {
+        let _replay = Replay {
+            test: "reshard_swarm",
+            seed,
+        };
+        let shape = ReshardConfig::from_seed(seed);
+        let run = run_reshard(seed, &shape).await;
+        assert!(
+            run.safety.is_none() && run.liveness.is_none(),
+            "reshard seed {seed} ({shape:?}): {run:?}"
+        );
+    }
+}
+
 /// Re-sharding seeds (#445) where a node learning the decision of a
 /// multi-shard dependency it never witnessed recovered it from a holder's
 /// report without the route that report carried: planned over the one shard

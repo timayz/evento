@@ -96,7 +96,13 @@ cluster.replace_node(NodeId(2), NodeId(4), "10.0.0.5:7000".parse::<PeerAddr>()?)
   so a node that left keeps its entry.
 - **Adding** installs at once: the members go on writing, and from that moment a
   majority counts the new node — three of four, with the fourth still copying. Add a
-  node when it is about to start, not long before.
+  node when it is about to start, not long before. The **next** node added takes a
+  transition instead, as a removal does, with writes refused meanwhile: a majority of
+  five need not hold one of a majority of the three the cluster began with, so the
+  writes from before the first addition are finished first, on every member (#643).
+  Start that node *before* asking for it. A change that took a transition — this one, a
+  removal, a replacement — settles what came before it: the addition after it installs
+  at once again.
 - **Removing and replacing** take a transition (§6): decided at once, done a few
   seconds later for a removal, and once the new node copied the store for a
   replacement. **Writes are refused meanwhile** (`WriteError::Unavailable`) and tried
@@ -564,7 +570,8 @@ refuses anything else before a vote, and a node never installs it.
   stamps (below).
 - **What a change does with writes in flight.** Every transaction is voted on and
   recovered under the layout it was coordinated under. A change that only adds a node
-  to a shard of three or four installs at once, and writes go on. Any other change —
+  to a shard installs at once, and writes go on — unless the shard gained another node
+  at once before and no transition drained it since (#643). Any other change —
   removing or replacing a node, adding two at once, moving slots or nodes between shards
   — takes two epochs (two removals at once in a row could leave a write in flight from
   before them without a read quorum of the replicas that stay): a *transition* keeps the old layout live

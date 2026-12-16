@@ -50,6 +50,15 @@
 //! none the node has yet to install, which a config-Paxos read rules out
 //! first (`Node::newer_epoch_ruled_out`, #447).
 //!
+//! The quorums of a layout installed at once meet those of the one before
+//! it, not those of the one before that: a second replica added at once
+//! after a first would leave three of five that hold no replica of two of
+//! the three the shard began with, whose writes nothing drained (#643). So
+//! a change installs at once only if its quorums also meet those of every
+//! layout a slot went through at once since it last drained
+//! ([`past_quorums_intersect`]); otherwise it takes a transition, whose
+//! drain settles them all.
+//!
 //! **Copying the moved slots.** In a transition, every node that gains slots
 //! ([`gainers`]) copies them before the change installs its layout: from each
 //! shard that holds some, it picks a replica whose watermark report is past
@@ -114,11 +123,89 @@ pub(crate) fn changed_slots(live: &Layout, next: &Layout) -> Vec<bool> {
 /// and two subsets of the old set meet when their sizes add up past it. Then
 /// a change needs no drain (see the module docs).
 pub(crate) fn quorums_intersect(live: &Layout, next: &Layout) -> bool {
-    slot_moves(live, next).into_iter().all(|(a, b)| {
-        let before = live.replicas_of(a);
-        let after = next.replicas_of(b);
-        let added = after.iter().filter(|node| !before.contains(node)).count();
-        next.slow_quorum_of(b).saturating_sub(added) + live.slow_quorum_of(a) > before.len()
+    slot_moves(live, next)
+        .into_iter()
+        .all(|(a, b)| shard_quorums_intersect(live, a, next, b))
+}
+
+/// Whether each slow quorum of shard `b` of `next` holds a replica of each
+/// slow quorum of shard `a` of `live` (see [`quorums_intersect`]).
+fn shard_quorums_intersect(live: &Layout, a: usize, next: &Layout, b: usize) -> bool {
+    let before = live.replicas_of(a);
+    let after = next.replicas_of(b);
+    let added = after.iter().filter(|node| !before.contains(node)).count();
+    next.slow_quorum_of(b).saturating_sub(added) + live.slow_quorum_of(a) > before.len()
+}
+
+/// The layout that was live at one epoch, and how it came to be.
+pub(crate) struct Past {
+    pub layout: Arc<Layout>,
+    /// Whether the epoch's entry installed the layout a transition drained
+    /// for: the writes planned before it on the slots it changed are
+    /// settled, applied at every replica that kept or gained one.
+    pub drained: bool,
+}
+
+/// Whether every slow quorum of `next` holds a replica of every slow quorum
+/// a write may still be in flight under, on every slot (#643). `history` is
+/// the layout live at each epoch, the installed one first, as far back as
+/// the node holds them.
+///
+/// A layout installed at once drained nothing: a write planned under the
+/// one before it is still voted on, recovered and committed under that
+/// one, by a quorum of it alone, with no end to how late. The quorums of
+/// the layout that followed meet its own — that is why it installed at once
+/// — but those of a layout after that need not: of `{0, 1, 2}`, grown to
+/// four and then to five replicas, `{1, 2}` commits a write that `{0, 3,
+/// 4}`, a quorum of the five, never hears of, and commits another one over.
+/// So a slot's replica sets are walked back from the installed one for as
+/// long as they were installed at once — down to the activation that
+/// drained the slot, or to epoch 0, before which there is nothing — and
+/// `next` has to meet each of them. False too when the history ends before
+/// either: the node cannot tell.
+pub(crate) fn past_quorums_intersect(history: &[Past], next: &Layout) -> bool {
+    let Some(live) = history.first() else {
+        return false;
+    };
+    // The slots that went through the same shards all along meet the same
+    // quorums: each such run is walked once.
+    let mut walked: Vec<Vec<u16>> = Vec::new();
+    (0..live.layout.slots().len()).all(|slot| {
+        let run: Vec<u16> = history
+            .iter()
+            .map(|past| past.layout.slots()[slot])
+            .chain([next.slots()[slot]])
+            .collect();
+        if walked.contains(&run) {
+            return true;
+        }
+        let b = next.slots()[slot] as usize;
+        let mut settled = false;
+        for (i, at) in history.iter().enumerate() {
+            if at.layout.epoch() == 0 {
+                settled = true;
+                break;
+            }
+            let Some(before) = history.get(i + 1) else {
+                break;
+            };
+            let (shard, old) = (
+                at.layout.slots()[slot] as usize,
+                before.layout.slots()[slot] as usize,
+            );
+            if same_replicas(at.layout.replicas_of(shard), before.layout.replicas_of(old)) {
+                continue;
+            }
+            if at.drained {
+                settled = true;
+                break;
+            }
+            if !shard_quorums_intersect(&before.layout, old, next, b) {
+                return false;
+            }
+        }
+        walked.push(run);
+        settled
     })
 }
 
@@ -130,7 +217,8 @@ pub(crate) fn quorums_intersect(live: &Layout, next: &Layout) -> bool {
 /// replicas that all stay. Not so after a removal: a second one could
 /// leave such a transaction without a read quorum of replicas that stay —
 /// a replica that left gets none of the writes after it, on which the
-/// transaction's execution may come to depend.
+/// transaction's execution may come to depend. Nor is this enough after
+/// another change that installed at once: see [`past_quorums_intersect`].
 pub(crate) fn installs_at_once(live: &Layout, next: &Layout) -> bool {
     live.slots() == next.slots()
         && gainers(live, next).iter().all(|node| !live.contains(*node))
@@ -539,6 +627,50 @@ mod tests {
             !at_once(vec![ids(&[0, 1, 2]), ids(&[3, 4, 5]), ids(&[6, 7, 8])]),
             "a split"
         );
+    }
+
+    /// A second replica added at once after a first would leave a quorum of
+    /// the five without a replica of one of the three's; not so once the
+    /// layout before drained, nor in another shard, nor from four to six.
+    #[test]
+    fn a_layout_installed_at_once_still_counts_for_the_next_change() {
+        let past = |layout: &Layout, drained: bool| Past {
+            layout: Arc::new(layout.clone()),
+            drained,
+        };
+        let three = Layout::new(0, vec![ids(&[0, 1, 2]), ids(&[5, 6, 7])]);
+        let four = Layout::new(1, vec![ids(&[0, 1, 2, 3]), ids(&[5, 6, 7])]);
+        let five = Layout::new(2, vec![ids(&[0, 1, 2, 3, 4]), ids(&[5, 6, 7])]);
+        assert!(past_quorums_intersect(&[past(&three, false)], &four));
+        assert!(installs_at_once(&four, &five));
+        assert!(
+            !past_quorums_intersect(&[past(&four, false), past(&three, false)], &five),
+            "a second replica, the first installed at once"
+        );
+        assert!(
+            past_quorums_intersect(&[past(&four, true), past(&three, false)], &five),
+            "the first installed by a transition that drained"
+        );
+        let other = Layout::new(2, vec![ids(&[0, 1, 2, 3]), ids(&[5, 6, 7, 8])]);
+        assert!(
+            past_quorums_intersect(&[past(&four, false), past(&three, false)], &other),
+            "a replica added to another shard"
+        );
+        // Three of four, then four of six: two of the first four, which
+        // meet any three of them.
+        let grown = |epoch, nodes: &[u64]| Layout::new(epoch, vec![ids(nodes)]);
+        let history = [
+            past(&grown(1, &[0, 1, 2, 3, 4]), false),
+            past(&grown(0, &[0, 1, 2, 3]), false),
+        ];
+        assert!(past_quorums_intersect(
+            &history,
+            &grown(2, &[0, 1, 2, 3, 4, 5])
+        ));
+        // A history that stops short of epoch 0 and of a drain proves
+        // nothing.
+        assert!(!past_quorums_intersect(&[past(&four, false)], &five));
+        assert!(!past_quorums_intersect(&[], &five));
     }
 
     /// One replica added to a shard of three, or one removed, keeps every
