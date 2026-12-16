@@ -922,7 +922,6 @@ async fn metadata_log_survives_restart() {
     let abc = ids.clone();
     let abcd = vec![NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
     let abcde: Vec<NodeId> = (0..5).map(NodeId).collect();
-    let abcdef: Vec<NodeId> = (0..6).map(NodeId).collect();
 
     // Build nodes keeping the journal handles, so node 0 can be rebuilt over its
     // durable journal (mirrors tests/restart.rs).
@@ -947,18 +946,20 @@ async fn metadata_log_survives_restart() {
         nodes.push(node);
     }
 
-    // Drive three epoch changes, each an addition that installs at once;
-    // node 0 records each in its durable journal.
+    // Drive three epochs: an addition that installs at once, a second one,
+    // which takes a transition (#643), and the change back that cancels
+    // it; node 0 records each in its durable journal.
     nodes[0]
         .change_topology(1, vec![abcd.clone()])
         .await
         .unwrap();
     nodes[0]
-        .change_topology(2, vec![abcde.clone()])
+        .propose_topology(2, vec![abcde.clone()])
         .await
         .unwrap();
+    nodes[0].recover_topology(2).await.unwrap();
     nodes[0]
-        .change_topology(3, vec![abcdef.clone()])
+        .change_topology(3, vec![abcd.clone()])
         .await
         .unwrap();
     await_epoch(&topos[0], 3).await;
@@ -982,7 +983,7 @@ async fn metadata_log_survives_restart() {
         3,
         "the restarted node re-installs the committed metadata log up to epoch 3"
     );
-    assert_eq!(fresh_topo.nodes(), abcdef, "and ends at the epoch-3 layout");
+    assert_eq!(fresh_topo.nodes(), abcd, "and ends at the epoch-3 layout");
 }
 
 /// One-way latency between two same-region nodes (a local hop).

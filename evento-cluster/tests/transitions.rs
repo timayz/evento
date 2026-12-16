@@ -669,3 +669,103 @@ async fn a_dependency_planned_under_an_epoch_the_learner_lacks_is_not_invalidate
     }
     assert!(holds(stores[0], &second), "node 0 lacks W");
 }
+
+/// #643, the nightly re-sharding swarm. Node 0 is cut off from 1 and 2,
+/// which commit T between them; node 3 is added at once and joins through
+/// node 0, so it holds nothing of T either. Every quorum of the four still
+/// holds 1 or 2. A fifth replica added at once as well, and joined through
+/// node 0 too, would make 0, 3 and 4 a quorum that never heard of T: W, a
+/// write at T's version, committed through them over it. The second
+/// addition takes a transition instead: the four stay the live layout
+/// until T drained, W is not committed meanwhile, and healed, every replica
+/// of the five holds T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_second_replica_added_after_a_first_takes_a_transition() {
+    let net = InMemoryNetwork::new();
+    let three = ids(&[0, 1, 2]);
+    let four = ids(&[0, 1, 2, 3]);
+    let five = ids(&[0, 1, 2, 3, 4]);
+    let config = NodeConfig {
+        fast_timeout: Duration::from_millis(20),
+        collect_timeout: Duration::from_millis(500),
+        recovery_interval: Duration::from_millis(20),
+        anti_entropy_interval: Duration::from_millis(25),
+        recovery_timeout: Duration::from_millis(100),
+        compaction_margin: Duration::from_millis(200),
+        ..NodeConfig::default()
+    };
+    let nodes: Vec<TestNode> = (0..5)
+        .map(|id| spawn_with(&net, id, vec![three.clone()], config))
+        .collect();
+    nodes[3].node.begin_join();
+    nodes[4].node.begin_join();
+    let _sweeps: Vec<_> = nodes.iter().map(TestNode::sweep).collect();
+
+    // Cut off from the two other members, not from the nodes to come.
+    net.partition(NodeId(0), NodeId(1));
+    net.partition(NodeId(0), NodeId(2));
+    let first = event("acc", 1);
+    let committed = nodes[1]
+        .node
+        .write(vec![first.clone()])
+        .await
+        .expect("T commits through replicas 1 and 2");
+    assert!(!committed.conflict);
+
+    let installed = nodes[1]
+        .node
+        .change_topology(1, vec![four.clone()])
+        .await
+        .expect("node 3 is added");
+    assert_eq!(installed, vec![four.clone()], "at once");
+    nodes[3]
+        .node
+        .join(NodeId(0))
+        .await
+        .expect("joins through 0");
+    assert!(!holds(&nodes[3].store, &first), "node 3 joined without T");
+
+    // The change blocks while it drains: left to run.
+    let change = {
+        let node = nodes[1].node.clone();
+        let five = five.clone();
+        tokio::spawn(async move { node.change_topology(2, vec![five]).await })
+    };
+    await_epoch(&nodes[1].topology, 2).await;
+    assert_eq!(
+        nodes[1].topology.layout().shards(),
+        [four],
+        "the second addition installed at once"
+    );
+    assert!(nodes[1].node.change_in_progress().is_some());
+
+    // Through node 0, which reaches node 3 alone (and node 4, no member
+    // yet): W commits nowhere.
+    let rival = event("acc", 1);
+    let written = tokio::time::timeout(
+        Duration::from_secs(1),
+        nodes[0].node.write(vec![rival.clone()]),
+    )
+    .await;
+    assert!(
+        !matches!(&written, Ok(Ok(outcome)) if !outcome.conflict),
+        "W committed over T"
+    );
+
+    net.heal_all_partitions();
+    let _ = change.await;
+    for node in &nodes {
+        await_epoch(&node.topology, 3).await;
+        assert_eq!(node.topology.layout().shards(), [five.clone()]);
+    }
+    for _ in 0..2_000 {
+        if nodes.iter().all(|node| holds(&node.store, &first)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        assert!(holds(&node.store, &first), "node {i} lacks T");
+        assert!(!holds(&node.store, &rival), "node {i} holds W");
+    }
+}

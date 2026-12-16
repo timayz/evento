@@ -403,7 +403,11 @@ control plane, everything else is Accord.
   that only adds replicas, after which every quorum of each changed shard still
   meets every quorum it had (one replica added to a shard of three), installs at
   once: the epochs above suffice, and a joiner catches up through the replicas
-  its shard kept. Any other change (removing or replacing a replica, adding two)
+  its shard kept — provided its quorums also meet those of every layout the
+  shard went through at once since it last drained (#643: a second replica
+  added at once after a first left three of five that held no replica of two of
+  the first three, and nothing had drained those two's writes; it takes a
+  transition now). Any other change (removing or replacing a replica, adding two)
   takes two decided entries, so that each key has one live layout at any time —
   a removal too: two installed at once in a row could leave a transaction in
   flight from before them without a read quorum of replicas that stay, its
@@ -1742,6 +1746,25 @@ scenario on a cluster of one). ✅ **Snapshots + compaction + log truncation** (
         it installs, or leaves the dependency to the holders it reaches
         from there (`cluster_orphan_judgments_deferred_total`;
         `a_dependency_planned_under_an_epoch_the_learner_lacks_is_not_invalidated`).
+        Two replicas added at once, one after the other, broke what the
+        first addition rests on (#643, the nightly re-sharding swarm). A
+        layout installs at once when each of its quorums holds a replica of
+        each quorum of the live one; that says nothing of the layout before
+        the live one, under which writes are still voted on and committed —
+        nothing drained them. Of `{0, 1, 2}` with node 0 cut off from the
+        two others, 1 and 2 committed a write; nodes 3 and 4 were added, at
+        epochs 1 and 2, and both joined through node 0, which held nothing
+        of it; 0, 3 and 4, a quorum of the five, committed another write at
+        its version. A change now installs at once only if its quorums also
+        meet those of every layout its slots went through at once, back to
+        the activation that last drained them or to epoch 0
+        (`reconfig::past_quorums_intersect`, from the metadata log);
+        otherwise it takes a transition, whose fences — reported by a quorum
+        of the live layout, which does meet those older quorums — and drain
+        settle every one of them
+        (`a_second_replica_added_after_a_first_takes_a_transition`; the seed
+        is pinned,
+        `a_second_addition_drains_the_writes_from_before_the_first`).
         The learner's recovery of a dependency a holder reports undecided
         dropped the route the report carried (#445, the re-sharding swarm).
         The holder's keys are its own shard's part, so a multi-shard

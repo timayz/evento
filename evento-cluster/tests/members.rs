@@ -268,6 +268,67 @@ async fn a_node_started_first_waits_to_be_added_then_copies_the_store() {
     }
 }
 
+/// A second node added after a first takes a transition (#643): a majority
+/// of the five need not hold one of a majority of the three founders, so
+/// the writes from before the first addition are finished everywhere
+/// first. The node copies the store meanwhile, and counts once it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_node_added_after_a_first_copies_the_store_in_a_transition() {
+    let root = temp_root("second-added");
+    let addrs = free_addrs(5).await;
+    let nodes = found(&root, &addrs).await;
+    for version in 1..=3 {
+        nodes[0].write("acc", version).await;
+    }
+
+    let open = |id: u64| {
+        let (root, addrs) = (root.clone(), addrs.clone());
+        tokio::spawn(async move { Member::open(&root, id, &addrs).await })
+    };
+    let opening = open(3);
+    let members = nodes[1]
+        .cluster
+        .add_node(NodeId(3), addrs[3])
+        .await
+        .unwrap();
+    assert_eq!(members.epoch, 1, "the first goes in at once");
+    let fourth = tokio::time::timeout(Duration::from_secs(60), opening)
+        .await
+        .expect("the first added node opens")
+        .unwrap();
+
+    let opening = open(4);
+    nodes[1]
+        .cluster
+        .add_node(NodeId(4), addrs[4])
+        .await
+        .unwrap();
+    let fifth = tokio::time::timeout(Duration::from_secs(60), opening)
+        .await
+        .expect("the second added node opens")
+        .unwrap();
+    assert!(fifth.cluster.health().joined_at_start);
+    for node in nodes.iter().chain([&fourth, &fifth]) {
+        node.await_members(&[0, 1, 2, 3, 4], "every node holds the five members")
+            .await;
+    }
+    assert_eq!(
+        nodes[1].cluster.members().epoch,
+        3,
+        "a transition, then the epoch that installs it"
+    );
+    assert_eq!(fifth.count("acc").await, 3, "the store was copied");
+    fifth.write("acc", 4).await;
+    for node in nodes.iter().chain([&fourth]) {
+        node.await_count("acc", 4, "every member reads the new node's write")
+            .await;
+    }
+
+    for node in nodes.into_iter().chain([fourth, fifth]) {
+        node.stop().await;
+    }
+}
+
 /// A node added before it starts, by two calls on two members, is added
 /// once. A member restarted meanwhile, onto the settings it always had,
 /// holds the four members from its journal and reaches the new node where

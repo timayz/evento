@@ -41,7 +41,7 @@ use crate::message::{
     CommandState, Condition, Key, Message, RecoveryRound, Status, SyncKnown, INVALIDATED_AT,
 };
 use crate::metrics::{Metrics, MetricsSnapshot};
-use crate::reconfig::{self, Fence, Floor, Transition};
+use crate::reconfig::{self, Fence, Floor, Past, Transition};
 use crate::replica::{ApplyReady, Refusal, Replica, RoutedRecovery, Sender};
 use crate::transport::Envelope;
 
@@ -10999,11 +10999,12 @@ impl Node {
     /// can ([`ShardMap::rebalanced`]): none with as many shards, only those a
     /// new shard needs, or a removed one leaves, otherwise.
     ///
-    /// A change that adds a replica to a shard of three installs `shards` at
+    /// A change that adds a replica to a shard installs `shards` at
     /// `epoch`: a new replica then joins through one its shard kept
     /// ([`join`](Node::join)). Any other change — removing or replacing a
-    /// replica, adding two, adding or removing shards, moving a replica to
-    /// another shard — takes two epochs (see `reconfig`):
+    /// replica, adding two, adding one to a shard that gained another at
+    /// once and has not drained since (#643), adding or removing shards,
+    /// moving a replica to another shard — takes two epochs (see `reconfig`):
     /// `epoch` decides a transition, during which writes to the keys it moves
     /// are refused with [`TopologyChanging`] while the writes in flight on them
     /// drain and every node gaining slots copies them; the next epoch installs
@@ -11041,11 +11042,11 @@ impl Node {
                 // only the tail left. Not for a change that installs at
                 // once: its new replica joins, over an empty store.
                 let next = Layout::from_map(epoch, map.clone());
-                if !reconfig::installs_at_once(&live, &next) {
+                if !self.installs_at_once(&live, &next) {
                     self.preseed_gainers(&live, &next).await;
                 }
                 let acceptors = self.topology.nodes();
-                let proposal = Self::change_entry(epoch, &live, map);
+                let proposal = self.change_entry(epoch, &live, map);
                 let decided = self.run_config_paxos(epoch, proposal, &acceptors).await?;
                 self.commit_topology(epoch, &decided, &acceptors).await;
                 decided
@@ -11069,11 +11070,11 @@ impl Node {
     }
 
     /// The entry a change from `live` to `map` decides at `epoch`: the new
-    /// layout at once when it can be installed so ([`reconfig::installs_at_once`]),
-    /// a transition otherwise.
-    fn change_entry(epoch: u64, live: &Layout, map: ShardMap) -> ConfigEntry {
+    /// layout at once when it can be installed so
+    /// ([`installs_at_once`](Self::installs_at_once)), a transition otherwise.
+    fn change_entry(&self, epoch: u64, live: &Layout, map: ShardMap) -> ConfigEntry {
         let next = Layout::from_map(epoch, map.clone());
-        if reconfig::installs_at_once(live, &next) {
+        if self.installs_at_once(live, &next) {
             ConfigEntry::Active {
                 layout: map,
                 drained: None,
@@ -11085,6 +11086,46 @@ impl Node {
                 since: epoch,
             }
         }
+    }
+
+    /// Whether a change from `live`, the installed layout, to `next` installs
+    /// at once: it only adds replicas whose quorums meet the live ones
+    /// ([`reconfig::installs_at_once`]), and those of every layout before it
+    /// a write may still be in flight under
+    /// ([`reconfig::past_quorums_intersect`], #643) — a second replica added
+    /// to a shard right after a first takes a transition, which drains them.
+    fn installs_at_once(&self, live: &Layout, next: &Layout) -> bool {
+        reconfig::installs_at_once(live, next)
+            && reconfig::past_quorums_intersect(&self.past_layouts(live.epoch()), next)
+    }
+
+    /// The layout live at each epoch from `installed`, the installed one,
+    /// back to the oldest the metadata log holds without a gap. Empty when
+    /// another epoch was installed meanwhile.
+    fn past_layouts(&self, installed: u64) -> Vec<Past> {
+        let log = self.meta_log.lock().expect("meta_log poisoned");
+        if log.installed_epoch != installed {
+            return Vec::new();
+        }
+        let mut past = Vec::new();
+        for epoch in (0..=installed).rev() {
+            let (Some(entry), Some(layout)) =
+                (log.entries.get(&epoch), self.topology.layout_at(epoch))
+            else {
+                break;
+            };
+            past.push(Past {
+                layout,
+                drained: matches!(
+                    entry,
+                    ConfigEntry::Active {
+                        drained: Some(_),
+                        ..
+                    }
+                ),
+            });
+        }
+        past
     }
 
     /// The `since` of the transition in progress, if it installs `map`.
@@ -12144,7 +12185,7 @@ impl Node {
         let live = self.topology.layout();
         let map = self.change_map(&live, proposed)?;
         let acceptors = self.topology.nodes();
-        let proposal = Self::change_entry(epoch, &live, map);
+        let proposal = self.change_entry(epoch, &live, map);
         self.run_config_paxos(epoch, proposal, &acceptors).await
     }
 

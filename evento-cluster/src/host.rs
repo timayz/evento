@@ -1241,6 +1241,14 @@ impl Cluster {
     /// store ([`addresses`]); the node itself reaches the members through
     /// its own [`Settings::peers`].
     ///
+    /// A node added goes in at once, and writes go on. The one added after
+    /// it takes a few seconds, as a removal does
+    /// ([`remove_node`](Self::remove_node)): writes are refused
+    /// ([`WriteError::Unavailable`](evento_core::WriteError::Unavailable))
+    /// while those in flight are finished and the new node copies the
+    /// store, so start it before the call. After such a change, or a
+    /// removal or a replacement, the next node goes in at once again.
+    ///
     /// Said twice, by one member or two, it is done once: a node that is a
     /// member already is left as it is. While another change of members is
     /// in progress ([`remove_node`](Self::remove_node),
